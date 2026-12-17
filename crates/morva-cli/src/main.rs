@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 use morva_core::json::Json;
 use morva_core::{
-    Action, AnalysisFinding, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
-    Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project, ProjectDiagnostic, ProjectFinding,
-    Scenario, ScenarioItem, SimulationReport, Span, analyze, check, parse, simulate_with_mode,
+    Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
+    Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project,
+    ProjectDiagnostic, ProjectFinding, Scenario, ScenarioItem, SimulationReport, Span, analyze,
+    check, parse, simulate_with_mode,
 };
 use morva_machine::{MachineModel, NamedSource};
 
@@ -1139,6 +1140,56 @@ fn format_expr(expression: &Expr) -> String {
         ExprKind::Or { left, right } => {
             format!("{} || {}", format_expr(left), format_expr(right))
         }
+        ExprKind::Decimal(literal) => literal.to_string(),
+        ExprKind::Negate(operand) => {
+            if matches!(operand.kind, ExprKind::Arithmetic { .. }) {
+                format!("-({})", format_expr(operand))
+            } else {
+                format!("-{}", format_expr(operand))
+            }
+        }
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let additive = |expression: &Expr| {
+                matches!(
+                    expression.kind,
+                    ExprKind::Arithmetic {
+                        operator: ArithmeticOperator::Add | ArithmeticOperator::Subtract,
+                        ..
+                    }
+                )
+            };
+            let wrap = |expression: &Expr, needed: bool| {
+                if needed {
+                    format!("({})", format_expr(expression))
+                } else {
+                    format_expr(expression)
+                }
+            };
+            let multiply = *operator == ArithmeticOperator::Multiply;
+            let left_text = wrap(left, multiply && additive(left));
+            let right_text = wrap(
+                right,
+                (multiply || *operator == ArithmeticOperator::Subtract) && additive(right)
+                    || multiply && matches!(right.kind, ExprKind::Arithmetic { .. }),
+            );
+            format!("{left_text} {} {right_text}", operator.as_str())
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => format!(
+            "{}({})",
+            function.text,
+            arguments
+                .iter()
+                .map(format_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -1332,6 +1383,8 @@ fn print_capabilities() {
     line("expression forms", &inventory.expression_forms);
     line("comparison operators", &inventory.comparison_operators);
     line("assignment operators", &inventory.assignment_operators);
+    line("arithmetic operators", &inventory.arithmetic_operators);
+    line("functions", &inventory.functions);
     line("literals", &inventory.literals);
     line("builtin types", &inventory.builtin_types);
     println!(

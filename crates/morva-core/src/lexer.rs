@@ -4,6 +4,8 @@ use crate::{Diagnostic, Span};
 pub(crate) enum TokenKind {
     Identifier(String),
     Integer(String),
+    /// Digits, '.', digits: an exact decimal literal.
+    Decimal(String),
     Newline,
     Symbol(char),
     Operator(&'static str),
@@ -45,7 +47,7 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 let split_left = tokens.last().and_then(|previous| {
                     (previous.span.end == start).then_some(match &previous.kind {
                         TokenKind::Identifier(_) => SplitLeft::Identifier,
-                        TokenKind::Integer(_) => SplitLeft::Integer,
+                        TokenKind::Integer(_) | TokenKind::Decimal(_) => SplitLeft::Integer,
                         TokenKind::Symbol(symbol @ ('=' | '!' | '>' | '<' | '+' | '-' | '|')) => {
                             SplitLeft::OperatorStart(*symbol)
                         }
@@ -94,11 +96,25 @@ pub(crate) fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
                     cursor += 1;
                 }
-                tokens.push(token(
-                    TokenKind::Integer(source[start..cursor].to_owned()),
-                    start,
-                    cursor,
-                ));
+                if bytes.get(cursor) == Some(&b'.')
+                    && bytes.get(cursor + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                        cursor += 1;
+                    }
+                    tokens.push(token(
+                        TokenKind::Decimal(source[start..cursor].to_owned()),
+                        start,
+                        cursor,
+                    ));
+                } else {
+                    tokens.push(token(
+                        TokenKind::Integer(source[start..cursor].to_owned()),
+                        start,
+                        cursor,
+                    ));
+                }
             }
             b'=' | b'!' | b'>' | b'<' | b'+' | b'-' | b'|' => {
                 cursor += 1;

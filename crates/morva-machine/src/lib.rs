@@ -586,6 +586,44 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
             ("right", ast_expression(right, model)),
             ("location", model.locate(expression.span)),
         ]),
+        ExprKind::Decimal(literal) => Json::Object(vec![
+            ("kind", Json::string("decimal")),
+            ("value", Json::string(&literal.to_string())),
+            ("location", model.locate(expression.span)),
+        ]),
+        ExprKind::Negate(operand) => Json::Object(vec![
+            ("kind", Json::string("negate")),
+            ("operand", ast_expression(operand, model)),
+            ("location", model.locate(expression.span)),
+        ]),
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => Json::Object(vec![
+            ("kind", Json::string("arithmetic")),
+            ("operator", Json::string(operator.as_str())),
+            ("left", ast_expression(left, model)),
+            ("right", ast_expression(right, model)),
+            ("location", model.locate(expression.span)),
+        ]),
+        ExprKind::Call {
+            function,
+            arguments,
+        } => Json::Object(vec![
+            ("kind", Json::string("call")),
+            ("function", Json::string(&function.text)),
+            (
+                "arguments",
+                Json::Array(
+                    arguments
+                        .iter()
+                        .map(|argument| ast_expression(argument, model))
+                        .collect(),
+                ),
+            ),
+            ("location", model.locate(expression.span)),
+        ]),
     }
 }
 
@@ -946,6 +984,15 @@ fn value_json(value: &Value) -> Json {
             ("type", Json::string("integer")),
             ("value", Json::string(&inner.to_string())),
         ]),
+        Value::Decimal { .. } => Json::Object(vec![
+            ("type", Json::string("decimal")),
+            ("value", Json::string(&value.to_string())),
+        ]),
+        Value::Money { currency, minor } => Json::Object(vec![
+            ("type", Json::string("money")),
+            ("currency", Json::string(currency)),
+            ("minor", Json::string(&minor.to_string())),
+        ]),
         Value::Enum { type_name, member } => Json::Object(vec![
             ("type", Json::string("enum")),
             ("enum", Json::string(type_name)),
@@ -973,6 +1020,11 @@ pub fn capabilities() -> Json {
             "assignment_operators",
             strings(&inventory.assignment_operators),
         ),
+        (
+            "arithmetic_operators",
+            strings(&inventory.arithmetic_operators),
+        ),
+        ("functions", strings(&inventory.functions)),
         ("literals", strings(&inventory.literals)),
         ("builtin_types", strings(&inventory.builtin_types)),
         (

@@ -53,6 +53,90 @@ pub(crate) enum ResolvedType<'a> {
     Builtin(BuiltinType),
     Entity(&'a Entity),
     Enum(&'a Enum),
+    /// Integer amount in the currency's minor unit, e.g. `Money<PHP>`.
+    Money(Currency),
+}
+
+/// An ISO 4217 style currency code: exactly three uppercase ASCII letters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Currency([u8; 3]);
+
+impl Currency {
+    fn parse(code: &str) -> Option<Self> {
+        let bytes: [u8; 3] = code.as_bytes().try_into().ok()?;
+        bytes
+            .iter()
+            .all(u8::is_ascii_uppercase)
+            .then_some(Self(bytes))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("currency codes are ASCII")
+    }
+}
+
+/// `Money<CUR>` type text to its currency code text, without validation.
+fn money_currency_text(name: &str) -> Option<&str> {
+    name.strip_prefix("Money<")?.strip_suffix('>')
+}
+
+pub(crate) fn money_currency(name: &str) -> Option<Currency> {
+    Currency::parse(money_currency_text(name)?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Numeric {
+    Integer,
+    Decimal,
+    Money(Currency),
+}
+
+impl Numeric {
+    fn of(resolved: ResolvedType<'_>) -> Option<Self> {
+        match resolved {
+            ResolvedType::Builtin(BuiltinType::Integer) => Some(Self::Integer),
+            ResolvedType::Builtin(BuiltinType::Decimal) => Some(Self::Decimal),
+            ResolvedType::Money(currency) => Some(Self::Money(currency)),
+            _ => None,
+        }
+    }
+
+    fn resolved<'a>(self) -> ResolvedType<'a> {
+        match self {
+            Self::Integer => ResolvedType::Builtin(BuiltinType::Integer),
+            Self::Decimal => ResolvedType::Builtin(BuiltinType::Decimal),
+            Self::Money(currency) => ResolvedType::Money(currency),
+        }
+    }
+}
+
+/// True for an expression built only from Integer literals, negation, and
+/// `+ - *`. Such constants may stand for a Decimal or a Money amount (in minor
+/// units) where the other side fixes that type; nothing else converts
+/// implicitly.
+pub(crate) fn is_integer_constant(expression: &Expr) -> bool {
+    integer_constant_value(expression).is_some()
+}
+
+pub(crate) fn integer_constant_value(expression: &Expr) -> Option<i64> {
+    match &expression.kind {
+        ExprKind::Integer(value) => Some(*value),
+        ExprKind::Negate(operand) => integer_constant_value(operand)?.checked_neg(),
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let left = integer_constant_value(left)?;
+            let right = integer_constant_value(right)?;
+            match operator {
+                ArithmeticOperator::Add => left.checked_add(right),
+                ArithmeticOperator::Subtract => left.checked_sub(right),
+                ArithmeticOperator::Multiply => left.checked_mul(right),
+            }
+        }
+        _ => None,
+    }
 }
 
 enum Operand<'a, 'b> {
@@ -470,8 +554,18 @@ fn check_scenario_value(
                 unsupported_scenario_value(value, diagnostics);
             }
         }
-        Some(ResolvedType::Builtin(BuiltinType::Integer)) => {
-            if !matches!(value.kind, ExprKind::Integer(_)) {
+        Some(ResolvedType::Builtin(BuiltinType::Integer) | ResolvedType::Money(_)) => {
+            if !is_integer_constant(value) {
+                unsupported_scenario_value(value, diagnostics);
+            }
+        }
+        Some(ResolvedType::Builtin(BuiltinType::Decimal)) => {
+            let decimal_literal = match &value.kind {
+                ExprKind::Decimal(_) => true,
+                ExprKind::Negate(operand) => matches!(operand.kind, ExprKind::Decimal(_)),
+                _ => false,
+            };
+            if !decimal_literal && !is_integer_constant(value) {
                 unsupported_scenario_value(value, diagnostics);
             }
         }
@@ -482,7 +576,7 @@ fn check_scenario_value(
 fn unsupported_scenario_value(value: &Expr, diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.push(Diagnostic::new(
         "MORVA3012",
-        "scenario values are limited to enum members, Boolean, and Integer",
+        "scenario values are limited to enum members, Boolean, Integer and Money constants, and Decimal literals",
         value.span,
     ));
 }
@@ -749,7 +843,12 @@ fn evaluate_formula(
     match &expression.kind {
         ExprKind::Boolean(true) => Tri::True,
         ExprKind::Boolean(false) => Tri::False,
-        ExprKind::Integer(_) | ExprKind::Path(_) => Tri::Unknown,
+        ExprKind::Integer(_)
+        | ExprKind::Decimal(_)
+        | ExprKind::Path(_)
+        | ExprKind::Negate(_)
+        | ExprKind::Arithmetic { .. }
+        | ExprKind::Call { .. } => Tri::Unknown,
         ExprKind::Not(operand) => {
             match evaluate_formula(operand, facts, parameters, index, used_paths) {
                 Tri::True => Tri::False,
@@ -830,7 +929,14 @@ fn literal_fact(
             path_literal_fact(left, *operator, right, parameters, index)
                 .or_else(|| path_literal_fact(right, *operator, left, parameters, index))
         }
-        ExprKind::Integer(_) | ExprKind::Path(_) | ExprKind::Not(_) | ExprKind::Or { .. } => None,
+        ExprKind::Integer(_)
+        | ExprKind::Decimal(_)
+        | ExprKind::Path(_)
+        | ExprKind::Not(_)
+        | ExprKind::Or { .. }
+        | ExprKind::Negate(_)
+        | ExprKind::Arithmetic { .. }
+        | ExprKind::Call { .. } => None,
     }
 }
 
@@ -901,9 +1007,14 @@ fn plain_literal(expression: &Expr) -> Option<LiteralFactValue> {
     match expression.kind {
         ExprKind::Boolean(value) => Some(LiteralFactValue::Boolean(value)),
         ExprKind::Integer(value) => Some(LiteralFactValue::Integer(value)),
-        ExprKind::Path(_) | ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. } => {
-            None
-        }
+        ExprKind::Decimal(_)
+        | ExprKind::Path(_)
+        | ExprKind::Binary { .. }
+        | ExprKind::Not(_)
+        | ExprKind::Or { .. }
+        | ExprKind::Negate(_)
+        | ExprKind::Arithmetic { .. }
+        | ExprKind::Call { .. } => None,
     }
 }
 
@@ -936,6 +1047,24 @@ fn check_type_name(name: &Name, index: &TypeIndex<'_>, diagnostics: &mut Vec<Dia
     if resolve_builtin(&name.text).is_some() {
         return;
     }
+    if let Some(code) = money_currency_text(&name.text) {
+        if Currency::parse(code).is_none() {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2025",
+                format!("Money currency '{code}' must be three uppercase ASCII letters"),
+                name.span,
+            ));
+        }
+        return;
+    }
+    if name.text == "Money" && !index.declarations.contains_key("Money") {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2025",
+            "Money requires a currency, for example Money<PHP>",
+            name.span,
+        ));
+        return;
+    }
     match index.declarations.get(name.text.as_str()) {
         None => diagnostics.push(Diagnostic::new(
             "MORVA2007",
@@ -958,6 +1087,9 @@ fn check_type_name(name: &Name, index: &TypeIndex<'_>, diagnostics: &mut Vec<Dia
 pub(crate) fn resolve_type<'a>(name: &Name, index: &TypeIndex<'a>) -> Option<ResolvedType<'a>> {
     if let Some(builtin) = resolve_builtin(&name.text) {
         return Some(ResolvedType::Builtin(builtin));
+    }
+    if money_currency_text(&name.text).is_some() {
+        return money_currency(&name.text).map(ResolvedType::Money);
     }
     let candidates = index.declarations.get(name.text.as_str())?;
     if candidates.len() != 1 {
@@ -1057,6 +1189,12 @@ fn check_binary_types(
     right: ResolvedType<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let (ResolvedType::Money(left), ResolvedType::Money(right)) = (left, right)
+        && left != right
+    {
+        mixed_currency(left, right, expression.span, diagnostics);
+        return;
+    }
     if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual)
         && (!is_scalar_or_enum(left)
             || (left != right && !has_decimal_integer_constant(expression, left, right)))
@@ -1077,7 +1215,7 @@ fn check_binary_types(
         diagnostics.push(Diagnostic::new(
             "MORVA2015",
             format!(
-                "operator '{}' requires Integer or Decimal operands, found {} and {}",
+                "operator '{}' requires Integer, Decimal, or same-currency Money operands, found {} and {}",
                 binary_operator_display(operator),
                 type_display(left),
                 type_display(right)
@@ -1096,6 +1234,7 @@ fn ordered_types_are_compatible(
         && matches!(
             left,
             ResolvedType::Builtin(BuiltinType::Integer | BuiltinType::Decimal)
+                | ResolvedType::Money(_)
         );
     if same_numeric_type {
         return true;
@@ -1116,24 +1255,40 @@ fn has_decimal_integer_constant(
     else {
         return false;
     };
-    matches!(
-        (left, right, &left_expression.kind, &right_expression.kind),
-        (
-            ResolvedType::Builtin(BuiltinType::Decimal),
-            ResolvedType::Builtin(BuiltinType::Integer),
-            _,
-            ExprKind::Integer(_)
-        ) | (
-            ResolvedType::Builtin(BuiltinType::Integer),
-            ResolvedType::Builtin(BuiltinType::Decimal),
-            ExprKind::Integer(_),
-            _
+    let widens = |target: ResolvedType<'_>| {
+        matches!(
+            target,
+            ResolvedType::Builtin(BuiltinType::Decimal) | ResolvedType::Money(_)
         )
-    )
+    };
+    match (left, right) {
+        (target, ResolvedType::Builtin(BuiltinType::Integer)) if widens(target) => {
+            is_integer_constant(right_expression)
+        }
+        (ResolvedType::Builtin(BuiltinType::Integer), target) if widens(target) => {
+            is_integer_constant(left_expression)
+        }
+        _ => false,
+    }
+}
+
+fn mixed_currency(left: Currency, right: Currency, span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.push(Diagnostic::new(
+        "MORVA2026",
+        format!(
+            "cannot mix currencies {} and {} without an explicit conversion",
+            left.as_str(),
+            right.as_str()
+        ),
+        span,
+    ));
 }
 
 fn is_scalar_or_enum(resolved: ResolvedType<'_>) -> bool {
-    matches!(resolved, ResolvedType::Builtin(_) | ResolvedType::Enum(_))
+    matches!(
+        resolved,
+        ResolvedType::Builtin(_) | ResolvedType::Enum(_) | ResolvedType::Money(_)
+    )
 }
 
 fn binary_operator_display(operator: BinaryOperator) -> &'static str {
@@ -1189,13 +1344,33 @@ fn check_assignment_value(
         let Some(expected) = expected else {
             return;
         };
-        if !matches!(expected, ResolvedType::Builtin(BuiltinType::Integer))
-            || !matches!(actual, ResolvedType::Builtin(BuiltinType::Integer))
+        if let (ResolvedType::Money(target), ResolvedType::Money(value)) = (expected, actual)
+            && target != value
         {
+            mixed_currency(target, value, assignment.span, diagnostics);
+            return;
+        }
+        let compatible = match (expected, actual) {
+            (
+                ResolvedType::Builtin(BuiltinType::Integer),
+                ResolvedType::Builtin(BuiltinType::Integer),
+            )
+            | (
+                ResolvedType::Builtin(BuiltinType::Decimal),
+                ResolvedType::Builtin(BuiltinType::Decimal),
+            )
+            | (ResolvedType::Money(_), ResolvedType::Money(_)) => true,
+            (
+                ResolvedType::Builtin(BuiltinType::Decimal) | ResolvedType::Money(_),
+                ResolvedType::Builtin(BuiltinType::Integer),
+            ) => is_integer_constant(expression),
+            _ => false,
+        };
+        if !compatible {
             diagnostics.push(Diagnostic::new(
                 "MORVA2017",
                 format!(
-                    "operator '{}' requires Integer target and value, found {} and {}",
+                    "operator '{}' requires numeric target and value of the same type, found {} and {}",
                     assignment_operator_display(assignment.operator),
                     type_display(expected),
                     type_display(actual)
@@ -1254,14 +1429,19 @@ fn check_set_compatibility(
     actual: ResolvedType<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if let (ResolvedType::Money(target), ResolvedType::Money(value)) = (expected, actual)
+        && target != value
+    {
+        mixed_currency(target, value, expression.span, diagnostics);
+        return;
+    }
     let decimal_integer_constant = matches!(
-        (expected, actual, &expression.kind),
+        (expected, actual),
         (
-            ResolvedType::Builtin(BuiltinType::Decimal),
-            ResolvedType::Builtin(BuiltinType::Integer),
-            ExprKind::Integer(_)
+            ResolvedType::Builtin(BuiltinType::Decimal) | ResolvedType::Money(_),
+            ResolvedType::Builtin(BuiltinType::Integer)
         )
-    );
+    ) && is_integer_constant(expression);
     if !decimal_integer_constant && (!is_scalar_or_enum(expected) || expected != actual) {
         diagnostics.push(Diagnostic::new(
             "MORVA2016",
@@ -1285,8 +1465,324 @@ fn resolve_operand<'a, 'b>(
     match &expression.kind {
         ExprKind::Integer(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Integer))),
         ExprKind::Boolean(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Boolean))),
+        ExprKind::Decimal(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Decimal))),
         ExprKind::Path(path) => resolve_path(path, fields, parameters, index, diagnostics),
         ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. } => Operand::Typed(None),
+        ExprKind::Negate(operand) => Operand::Typed(
+            numeric_operand(operand, "-", fields, parameters, index, diagnostics)
+                .map(Numeric::resolved),
+        ),
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let symbol = operator.as_str();
+            let left_type = numeric_operand(left, symbol, fields, parameters, index, diagnostics);
+            let right_type = numeric_operand(right, symbol, fields, parameters, index, diagnostics);
+            let (Some(left_type), Some(right_type)) = (left_type, right_type) else {
+                return Operand::Typed(None);
+            };
+            let combined = if *operator == ArithmeticOperator::Multiply {
+                combine_product(
+                    left,
+                    left_type,
+                    right,
+                    right_type,
+                    expression.span,
+                    diagnostics,
+                )
+            } else {
+                combine_same(
+                    symbol,
+                    left,
+                    left_type,
+                    right,
+                    right_type,
+                    expression.span,
+                    diagnostics,
+                )
+            };
+            Operand::Typed(combined.map(Numeric::resolved))
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => Operand::Typed(
+            check_call(
+                function,
+                arguments,
+                expression.span,
+                fields,
+                parameters,
+                index,
+                diagnostics,
+            )
+            .map(Numeric::resolved),
+        ),
+    }
+}
+
+fn numeric_operand(
+    expression: &Expr,
+    operator: &str,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Numeric> {
+    if matches!(
+        expression.kind,
+        ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. }
+    ) {
+        check_predicate(expression, fields, parameters, index, diagnostics);
+        non_numeric(
+            operator,
+            ResolvedType::Builtin(BuiltinType::Boolean),
+            expression.span,
+            diagnostics,
+        );
+        return None;
+    }
+    match resolve_operand(expression, fields, parameters, index, diagnostics) {
+        Operand::Unbound(name) => {
+            unknown_reference(name, diagnostics);
+            None
+        }
+        Operand::Typed(Some(resolved)) => {
+            let numeric = Numeric::of(resolved);
+            if numeric.is_none() {
+                non_numeric(operator, resolved, expression.span, diagnostics);
+            }
+            numeric
+        }
+        Operand::Typed(None) => None,
+    }
+}
+
+fn non_numeric(
+    operator: &str,
+    resolved: ResolvedType<'_>,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnostics.push(Diagnostic::new(
+        "MORVA2027",
+        format!(
+            "'{operator}' requires Integer, Decimal, or Money operands, found {}",
+            type_display(resolved)
+        ),
+        span,
+    ));
+}
+
+fn incompatible_numeric(
+    operator: &str,
+    left: Numeric,
+    right: Numeric,
+    detail: &str,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnostics.push(Diagnostic::new(
+        "MORVA2027",
+        format!(
+            "'{operator}' cannot combine {} and {}{detail}",
+            type_display(left.resolved()),
+            type_display(right.resolved())
+        ),
+        span,
+    ));
+}
+
+/// `+`, `-`, `min`, and `max`: both sides share one type. An Integer constant
+/// may stand for the Decimal or Money on the other side.
+fn combine_same(
+    operator: &str,
+    left_expression: &Expr,
+    left: Numeric,
+    right_expression: &Expr,
+    right: Numeric,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Numeric> {
+    match (left, right) {
+        (Numeric::Money(a), Numeric::Money(b)) if a != b => {
+            mixed_currency(a, b, span, diagnostics);
+            None
+        }
+        _ if left == right => Some(left),
+        (target, Numeric::Integer) if is_integer_constant(right_expression) => Some(target),
+        (Numeric::Integer, target) if is_integer_constant(left_expression) => Some(target),
+        _ => {
+            incompatible_numeric(
+                operator,
+                left,
+                right,
+                " without an explicit conversion",
+                span,
+                diagnostics,
+            );
+            None
+        }
+    }
+}
+
+/// `*`: Money scales only by an Integer (for example a basis-point rate);
+/// fractional rates go through an explicitly rounding division.
+fn combine_product(
+    left_expression: &Expr,
+    left: Numeric,
+    right_expression: &Expr,
+    right: Numeric,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Numeric> {
+    match (left, right) {
+        (Numeric::Integer, Numeric::Integer) => Some(Numeric::Integer),
+        (Numeric::Decimal, Numeric::Decimal) => Some(Numeric::Decimal),
+        (Numeric::Money(currency), Numeric::Integer)
+        | (Numeric::Integer, Numeric::Money(currency)) => Some(Numeric::Money(currency)),
+        (Numeric::Decimal, Numeric::Integer) if is_integer_constant(right_expression) => {
+            Some(Numeric::Decimal)
+        }
+        (Numeric::Integer, Numeric::Decimal) if is_integer_constant(left_expression) => {
+            Some(Numeric::Decimal)
+        }
+        _ => {
+            incompatible_numeric(
+                "*",
+                left,
+                right,
+                "; Money scales only by Integer, use div_* for fractional rates",
+                span,
+                diagnostics,
+            );
+            None
+        }
+    }
+}
+
+fn check_call(
+    function: &Name,
+    arguments: &[Expr],
+    span: Span,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Numeric> {
+    let Some(builtin) = BuiltinFunction::from_name(&function.text) else {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2028",
+            format!(
+                "unknown function '{}'; available: {}",
+                function.text,
+                BuiltinFunction::ALL.map(BuiltinFunction::as_str).join(", ")
+            ),
+            function.span,
+        ));
+        return None;
+    };
+    if arguments.len() != builtin.arity() {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2029",
+            format!(
+                "function '{}' expects {} arguments, found {}",
+                builtin.as_str(),
+                builtin.arity(),
+                arguments.len()
+            ),
+            span,
+        ));
+        return None;
+    }
+    let name = builtin.as_str();
+    let types = arguments
+        .iter()
+        .map(|argument| numeric_operand(argument, name, fields, parameters, index, diagnostics))
+        .collect::<Option<Vec<_>>>()?;
+    let divisor = arguments.last().expect("every builtin takes arguments");
+    if matches!(
+        builtin,
+        BuiltinFunction::Divide(_) | BuiltinFunction::Prorate(_)
+    ) && (integer_constant_value(divisor) == Some(0)
+        || matches!(divisor.kind, ExprKind::Decimal(literal) if literal.mantissa == 0))
+    {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2030",
+            format!("'{name}' divides by zero"),
+            divisor.span,
+        ));
+        return None;
+    }
+    match builtin {
+        BuiltinFunction::Min | BuiltinFunction::Max => combine_same(
+            name,
+            &arguments[0],
+            types[0],
+            &arguments[1],
+            types[1],
+            span,
+            diagnostics,
+        ),
+        BuiltinFunction::Divide(_) => match (types[0], types[1]) {
+            (Numeric::Integer, Numeric::Integer) => Some(Numeric::Integer),
+            (Numeric::Money(currency), Numeric::Integer) => Some(Numeric::Money(currency)),
+            (Numeric::Money(a), Numeric::Money(b)) if a == b => Some(Numeric::Integer),
+            (Numeric::Money(a), Numeric::Money(b)) => {
+                mixed_currency(a, b, span, diagnostics);
+                None
+            }
+            (Numeric::Decimal, Numeric::Decimal | Numeric::Integer)
+            | (Numeric::Integer, Numeric::Decimal) => Some(Numeric::Integer),
+            (left, right) => {
+                incompatible_numeric(
+                    name,
+                    left,
+                    right,
+                    "; divide Money by Integer or by Money of the same currency",
+                    span,
+                    diagnostics,
+                );
+                None
+            }
+        },
+        BuiltinFunction::Prorate(_) => {
+            let (amount, part, whole) = (types[0], types[1], types[2]);
+            if amount == Numeric::Decimal {
+                incompatible_numeric(
+                    name,
+                    amount,
+                    part,
+                    "; the prorated amount must be Integer or Money",
+                    span,
+                    diagnostics,
+                );
+                return None;
+            }
+            match (part, whole) {
+                (Numeric::Money(a), Numeric::Money(b)) if a != b => {
+                    mixed_currency(a, b, span, diagnostics);
+                    None
+                }
+                (Numeric::Money(_), Numeric::Money(_))
+                | (Numeric::Integer | Numeric::Decimal, Numeric::Integer | Numeric::Decimal) => {
+                    Some(amount)
+                }
+                (part, whole) => {
+                    incompatible_numeric(
+                        name,
+                        part,
+                        whole,
+                        "; part and whole must both be Money of one currency or both be numbers",
+                        span,
+                        diagnostics,
+                    );
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -1294,11 +1790,12 @@ fn is_boolean(resolved: ResolvedType<'_>) -> bool {
     matches!(resolved, ResolvedType::Builtin(BuiltinType::Boolean))
 }
 
-fn type_display(resolved: ResolvedType<'_>) -> &str {
+fn type_display(resolved: ResolvedType<'_>) -> String {
     match resolved {
-        ResolvedType::Builtin(builtin) => builtin.display(),
-        ResolvedType::Entity(entity) => &entity.name.text,
-        ResolvedType::Enum(enumeration) => &enumeration.name.text,
+        ResolvedType::Builtin(builtin) => builtin.display().to_owned(),
+        ResolvedType::Entity(entity) => entity.name.text.clone(),
+        ResolvedType::Enum(enumeration) => enumeration.name.text.clone(),
+        ResolvedType::Money(currency) => format!("Money<{}>", currency.as_str()),
     }
 }
 

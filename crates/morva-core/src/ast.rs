@@ -487,7 +487,22 @@ impl RebaseSpans for Expr {
                 left.rebase_spans(base)?;
                 right.rebase_spans(base)
             }
-            ExprKind::Integer(_) | ExprKind::Boolean(_) => Some(()),
+            ExprKind::Negate(operand) => operand.rebase_spans(base),
+            ExprKind::Arithmetic { left, right, .. } => {
+                left.rebase_spans(base)?;
+                right.rebase_spans(base)
+            }
+            ExprKind::Call {
+                function,
+                arguments,
+            } => {
+                function.rebase_spans(base)?;
+                for argument in arguments {
+                    argument.rebase_spans(base)?;
+                }
+                Some(())
+            }
+            ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => Some(()),
         }
     }
 }
@@ -495,8 +510,24 @@ impl RebaseSpans for Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprKind {
     Integer(i64),
+    /// An exact decimal literal such as `0.25`: `mantissa / 10^scale`.
+    Decimal(DecimalLiteral),
     Boolean(bool),
     Path(Path),
+    /// Arithmetic negation `-operand`.
+    Negate(Box<Expr>),
+    /// `left + right`, `left - right`, or `left * right`. Division has no
+    /// operator; it is only available through an explicitly rounding function.
+    Arithmetic {
+        left: Box<Expr>,
+        operator: ArithmeticOperator,
+        right: Box<Expr>,
+    },
+    /// A call to one of the [`BuiltinFunction`]s.
+    Call {
+        function: Name,
+        arguments: Vec<Expr>,
+    },
     Binary {
         left: Box<Expr>,
         operator: BinaryOperator,
@@ -507,6 +538,138 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecimalLiteral {
+    pub mantissa: i128,
+    pub scale: u32,
+}
+
+impl std::fmt::Display for DecimalLiteral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        format_scaled(self.mantissa, self.scale, f)
+    }
+}
+
+/// Writes `mantissa / 10^scale` exactly, keeping `scale` fraction digits.
+pub(crate) fn format_scaled(
+    mantissa: i128,
+    scale: u32,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let digits = mantissa.unsigned_abs().to_string();
+    let sign = if mantissa < 0 { "-" } else { "" };
+    let scale = scale as usize;
+    if scale == 0 {
+        return write!(f, "{sign}{digits}");
+    }
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    write!(f, "{sign}{whole}.{fraction}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithmeticOperator {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+impl ArithmeticOperator {
+    pub const ALL: [Self; 3] = [Self::Add, Self::Subtract, Self::Multiply];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Subtract => "-",
+            Self::Multiply => "*",
+        }
+    }
+}
+
+/// How a quotient is rounded to an integer. Every division in Morva names one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    /// Toward negative infinity.
+    Floor,
+    /// Toward positive infinity.
+    Ceil,
+    /// Toward zero.
+    Trunc,
+    /// To nearest, ties away from zero.
+    HalfUp,
+    /// To nearest, ties to the even neighbor.
+    HalfEven,
+}
+
+impl RoundingMode {
+    pub const ALL: [Self; 5] = [
+        Self::Floor,
+        Self::Ceil,
+        Self::Trunc,
+        Self::HalfUp,
+        Self::HalfEven,
+    ];
+}
+
+/// Built-in functions. Division only exists through these, so the rounding
+/// mode and the point where rounding happens are explicit in the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinFunction {
+    /// `div_<mode>(numerator, denominator)`.
+    Divide(RoundingMode),
+    /// `prorate_<mode>(amount, part, whole)`: `amount * part / whole`, rounded
+    /// once. `part` and `whole` share one type; the result has `amount`'s type.
+    Prorate(RoundingMode),
+    Min,
+    Max,
+}
+
+impl BuiltinFunction {
+    pub const ALL: [Self; 12] = [
+        Self::Divide(RoundingMode::Floor),
+        Self::Divide(RoundingMode::Ceil),
+        Self::Divide(RoundingMode::Trunc),
+        Self::Divide(RoundingMode::HalfUp),
+        Self::Divide(RoundingMode::HalfEven),
+        Self::Prorate(RoundingMode::Floor),
+        Self::Prorate(RoundingMode::Ceil),
+        Self::Prorate(RoundingMode::Trunc),
+        Self::Prorate(RoundingMode::HalfUp),
+        Self::Prorate(RoundingMode::HalfEven),
+        Self::Min,
+        Self::Max,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        use RoundingMode::*;
+        match self {
+            Self::Divide(Floor) => "div_floor",
+            Self::Divide(Ceil) => "div_ceil",
+            Self::Divide(Trunc) => "div_trunc",
+            Self::Divide(HalfUp) => "div_half_up",
+            Self::Divide(HalfEven) => "div_half_even",
+            Self::Prorate(Floor) => "prorate_floor",
+            Self::Prorate(Ceil) => "prorate_ceil",
+            Self::Prorate(Trunc) => "prorate_trunc",
+            Self::Prorate(HalfUp) => "prorate_half_up",
+            Self::Prorate(HalfEven) => "prorate_half_even",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|item| item.as_str() == name)
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Prorate(_) => 3,
+            Self::Divide(_) | Self::Min | Self::Max => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -220,7 +220,7 @@ fn capabilities_distinguish_parsed_checked_and_executable_constructs() {
     let stdout = text(&output.stdout);
     assert!(stdout.contains("\nconstruct support:\n"));
     assert!(stdout.contains("  ensures clause: executable, critical\n"));
-    assert!(stdout.contains("  Decimal, String, and ID fields: checked, advisory\n"));
+    assert!(stdout.contains("  String and ID fields: checked, advisory\n"));
     assert!(stdout.contains("  soft behavior 'idempotent': parsed, critical\n"));
     assert!(stdout.contains("  soft behavior 'implementation_hint': parsed, advisory\n"));
 

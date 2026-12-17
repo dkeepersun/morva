@@ -1,11 +1,14 @@
 use crate::analysis::{Criticality, SupportLevel};
-use crate::ast::{AssignmentOperator, BinaryOperator, ClauseKind, SoftBehaviorKind};
+use crate::ast::{
+    ArithmeticOperator, AssignmentOperator, BinaryOperator, BuiltinFunction, ClauseKind,
+    SoftBehaviorKind,
+};
 use crate::parser::{COMPATIBILITY_CONTAINER_KINDS, SEMANTIC_DECLARATION_KINDS};
 use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 2;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -15,6 +18,9 @@ pub struct CapabilityInventory {
     pub expression_forms: Vec<&'static str>,
     pub comparison_operators: Vec<&'static str>,
     pub assignment_operators: Vec<&'static str>,
+    pub arithmetic_operators: Vec<&'static str>,
+    /// Built-in functions; every division names its rounding mode.
+    pub functions: Vec<&'static str>,
     pub literals: Vec<&'static str>,
     pub builtin_types: Vec<&'static str>,
     pub builtin_type_aliases: Vec<(&'static str, &'static str)>,
@@ -73,7 +79,12 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Critical,
         ),
         item(
-            "Decimal, String, and ID fields",
+            "Integer, Decimal, and Money<CUR> arithmetic",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
+            "String and ID fields",
             SupportLevel::Checked,
             Criticality::Advisory,
         ),
@@ -116,25 +127,36 @@ pub fn capabilities() -> CapabilityInventory {
             "Boolean negation",
             "grouped predicate",
             "Boolean disjunction (left-associative, short-circuit)",
+            "arithmetic (+, -, * and unary -, checked for overflow)",
+            "grouped arithmetic",
+            "built-in function call",
         ],
         comparison_operators: BinaryOperator::ALL.map(BinaryOperator::as_str).to_vec(),
         assignment_operators: AssignmentOperator::ALL
             .map(AssignmentOperator::as_str)
             .to_vec(),
-        literals: vec!["Integer", "Boolean", "enum member"],
-        builtin_types: BUILTIN_TYPE_NAMES.to_vec(),
+        arithmetic_operators: ArithmeticOperator::ALL
+            .map(ArithmeticOperator::as_str)
+            .to_vec(),
+        functions: BuiltinFunction::ALL.map(BuiltinFunction::as_str).to_vec(),
+        literals: vec!["Integer", "Decimal", "Boolean", "enum member"],
+        builtin_types: BUILTIN_TYPE_NAMES
+            .iter()
+            .copied()
+            .chain(["Money<CUR>"])
+            .collect(),
         builtin_type_aliases: BUILTIN_TYPE_ALIASES.to_vec(),
-        simulation_value_types: vec!["enum member", "Boolean", "Integer"],
+        simulation_value_types: vec!["enum member", "Boolean", "Integer", "Decimal", "Money"],
         simulation_phases: SimulationPhase::ALL.map(SimulationPhase::as_str).to_vec(),
         compatibility_containers: COMPATIBILITY_CONTAINER_KINDS.to_vec(),
         soft_behaviors: SoftBehaviorKind::ALL.map(SoftBehaviorKind::as_str).to_vec(),
         construct_support: construct_support(),
         unsupported: vec![
             "logical 'and' operator (use multiple clauses)",
-            "arithmetic expressions",
+            "division operator '/' (use div_* or prorate_* with an explicit rounding mode)",
+            "implicit numeric or currency conversion",
+            "Decimal-valued division (div_* and prorate_* return Integer or Money)",
             "String literals",
-            "Decimal literals",
-            "negative number literals",
             "collections and one-to-many relationships",
             "optional fields",
             "quantifiers",

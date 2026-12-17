@@ -4,6 +4,7 @@ mod capabilities;
 mod diagnostic;
 pub mod json;
 mod lexer;
+mod numeric;
 mod parser;
 mod project;
 pub mod protocol;

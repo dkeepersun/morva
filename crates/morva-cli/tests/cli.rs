@@ -1236,10 +1236,14 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v2\n"));
+    assert!(stdout.starts_with("capabilities: v3\n"));
     assert!(stdout.contains("\ndeclarations: system, entity, enum, action, scenario\n"));
     assert!(stdout.contains(
-        "\nexpression forms: path reference, Integer literal, Boolean literal, binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit)\n"
+        "\nexpression forms: path reference, Integer literal, Boolean literal, binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call\n"
+    ));
+    assert!(stdout.contains("\narithmetic operators: +, -, *\n"));
+    assert!(stdout.contains(
+        "\nfunctions: div_floor, div_ceil, div_trunc, div_half_up, div_half_even, prorate_floor, prorate_ceil, prorate_trunc, prorate_half_up, prorate_half_even, min, max\n"
     ));
     assert!(stdout.contains("\ncomparison operators: ==, !=, >, >=, <, <=\n"));
     assert!(stdout.contains("\nassignment operators: =, +=, -=\n"));
@@ -1502,7 +1506,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 2"));
+    assert!(stdout.contains("\"version\": 3"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",

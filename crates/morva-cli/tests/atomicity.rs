@@ -85,3 +85,24 @@ fn json_report_carries_outcome_initial_and_committed_state() {
     assert!(stdout.contains("\"outcome\": \"committed\""));
     assert!(stdout.contains("\"action_committed\": true"));
 }
+
+#[test]
+fn settlement_example_computes_the_fee_split_in_money() {
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/settlement-fee.morva");
+    let path = example.to_str().unwrap();
+    let check = morva(&["check", "--strict", path]);
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check.stderr));
+    let output = morva(&["simulate", path, "TierFee15000"]);
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("  o.fee: <unset> -> 400 PHP\n"));
+    assert!(stdout.contains("  o.platform: <unset> -> 200 PHP\n"));
+    let json = text(&morva(&["simulate", "--format", "json", path, "TierFee15000"]).stdout);
+    assert!(json.contains("\"type\": \"money\",\n"));
+    assert!(json.contains("\"currency\": \"PHP\""));
+    assert!(json.contains("\"minor\": \"400\""));
+    let parsed = text(&morva(&["parse", path]).stdout);
+    assert!(parsed.contains("field fee: Money<PHP>"));
+    assert!(parsed.contains("effects o.platform = o.fee - o.first - o.second"));
+}

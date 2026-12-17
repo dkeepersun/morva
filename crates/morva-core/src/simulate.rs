@@ -2,13 +2,27 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::ast::*;
+use crate::numeric;
 use crate::{CheckMode, Diagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Boolean(bool),
     Integer(i64),
-    Enum { type_name: String, member: String },
+    /// Exact decimal `mantissa / 10^scale`.
+    Decimal {
+        mantissa: i128,
+        scale: u32,
+    },
+    /// Amount in the minor unit of `currency`.
+    Money {
+        currency: String,
+        minor: i64,
+    },
+    Enum {
+        type_name: String,
+        member: String,
+    },
 }
 
 impl fmt::Display for Value {
@@ -16,6 +30,8 @@ impl fmt::Display for Value {
         match self {
             Self::Boolean(value) => write!(f, "{value}"),
             Self::Integer(value) => write!(f, "{value}"),
+            Self::Decimal { mantissa, scale } => crate::ast::format_scaled(*mantissa, *scale, f),
+            Self::Money { currency, minor } => write!(f, "{minor} {currency}"),
             Self::Enum { member, .. } => f.write_str(member),
         }
     }
@@ -347,6 +363,7 @@ pub fn simulate_with_mode(
                     ));
                 }
             };
+            let value = coerce(value, &field.type_name);
             let path = assignment.target.display();
             if report.state.contains_key(&path) {
                 return Ok(fail(
@@ -419,8 +436,10 @@ pub fn simulate_with_mode(
                 ));
             }
         };
-        if let Err(error) =
-            ensure_value_type(&value, &field.type_name, &model, assignment.value.span)
+        let value = coerce(value, &field.type_name);
+        if assignment.operator == AssignmentOperator::Set
+            && let Err(error) =
+                ensure_value_type(&value, &field.type_name, &model, assignment.value.span)
         {
             return Ok(fail(
                 report,
@@ -433,36 +452,37 @@ pub fn simulate_with_mode(
         let after = match assignment.operator {
             AssignmentOperator::Set => value,
             AssignmentOperator::Add | AssignmentOperator::Subtract => {
-                let Some(Value::Integer(current)) = before.as_ref() else {
+                let Some(current) = before.as_ref().filter(|value| numeric::is_numeric(value))
+                else {
                     return Ok(fail(
                         report,
                         SimulationPhase::Effects,
-                        format!("uninitialized or non-Integer compound target '{path}'"),
+                        format!("uninitialized or non-numeric compound target '{path}'"),
                         assignment.target.span,
                     ));
                 };
-                let Value::Integer(delta) = value else {
-                    return Ok(fail(
-                        report,
-                        SimulationPhase::Effects,
-                        "compound assignment value must be Integer",
-                        assignment.value.span,
-                    ));
-                };
-                let result = match assignment.operator {
-                    AssignmentOperator::Add => current.checked_add(delta),
-                    AssignmentOperator::Subtract => current.checked_sub(delta),
-                    AssignmentOperator::Set => unreachable!(),
-                };
-                let Some(result) = result else {
-                    return Ok(fail(
-                        report,
-                        SimulationPhase::Effects,
-                        "Integer arithmetic overflow",
-                        assignment.span,
-                    ));
-                };
-                Value::Integer(result)
+                let result = numeric::add(
+                    current,
+                    &value,
+                    assignment.operator == AssignmentOperator::Subtract,
+                )
+                .map(|result| coerce(result, &field.type_name))
+                .and_then(|result| {
+                    ensure_value_type(&result, &field.type_name, &model, assignment.span)
+                        .map(|()| result)
+                        .map_err(|error| error.message)
+                });
+                match result {
+                    Ok(result) => result,
+                    Err(message) => {
+                        return Ok(fail(
+                            report,
+                            SimulationPhase::Effects,
+                            message,
+                            assignment.span,
+                        ));
+                    }
+                }
             }
         };
         report.state.insert(path.clone(), after.clone());
@@ -670,8 +690,92 @@ fn evaluate_value(
 ) -> Result<Value, RuntimeError> {
     match &expression.kind {
         ExprKind::Integer(value) => {
+            if let Some(expected) = expected {
+                if expected.text == "Decimal" {
+                    return Ok(Value::Decimal {
+                        mantissa: i128::from(*value),
+                        scale: 0,
+                    });
+                }
+                if let Some(currency) = crate::semantic::money_currency(&expected.text) {
+                    return Ok(Value::Money {
+                        currency: currency.as_str().to_owned(),
+                        minor: *value,
+                    });
+                }
+            }
             ensure_literal_type(expected, &["Int", "Integer"], expression.span)?;
             Ok(Value::Integer(*value))
+        }
+        ExprKind::Decimal(literal) => {
+            ensure_literal_type(expected, &["Decimal"], expression.span)?;
+            Ok(Value::Decimal {
+                mantissa: literal.mantissa,
+                scale: literal.scale,
+            })
+        }
+        ExprKind::Negate(operand) => {
+            let value = evaluate_value(operand, expected, context, state, model)?;
+            numeric::negate(&value).map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
+        }
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_value(left, None, context, state, model)?;
+            let right = evaluate_value(right, None, context, state, model)?;
+            match operator {
+                ArithmeticOperator::Add => numeric::add(&left, &right, false),
+                ArithmeticOperator::Subtract => numeric::add(&left, &right, true),
+                ArithmeticOperator::Multiply => numeric::multiply(&left, &right),
+            }
+            .map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => {
+            let Some(builtin) = BuiltinFunction::from_name(&function.text) else {
+                return Err(RuntimeError {
+                    message: format!("unknown function '{}'", function.text),
+                    span: function.span,
+                });
+            };
+            let values = arguments
+                .iter()
+                .map(|argument| evaluate_value(argument, None, context, state, model))
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.len() != builtin.arity() {
+                return Err(RuntimeError {
+                    message: format!(
+                        "function '{}' expects {} arguments",
+                        builtin.as_str(),
+                        builtin.arity()
+                    ),
+                    span: expression.span,
+                });
+            }
+            match builtin {
+                BuiltinFunction::Divide(mode) => {
+                    numeric::divide_values(&values[0], &values[1], mode)
+                }
+                BuiltinFunction::Prorate(mode) => {
+                    numeric::prorate_values(&values[0], &values[1], &values[2], mode)
+                }
+                BuiltinFunction::Min => numeric::minimum_or_maximum(&values[0], &values[1], false),
+                BuiltinFunction::Max => numeric::minimum_or_maximum(&values[0], &values[1], true),
+            }
+            .map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
         }
         ExprKind::Boolean(value) => {
             ensure_literal_type(expected, &["Bool", "Boolean"], expression.span)?;
@@ -740,6 +844,18 @@ fn evaluate_binary(
             evaluate_value(right, None, context, state, model)?,
         )
     };
+    if numeric::is_numeric(&left) && numeric::is_numeric(&right) {
+        let ordering =
+            numeric::compare(&left, &right).map_err(|message| RuntimeError { message, span })?;
+        return Ok(Value::Boolean(match operator {
+            BinaryOperator::Equal => ordering.is_eq(),
+            BinaryOperator::NotEqual => ordering.is_ne(),
+            BinaryOperator::Greater => ordering.is_gt(),
+            BinaryOperator::GreaterEqual => ordering.is_ge(),
+            BinaryOperator::Less => ordering.is_lt(),
+            BinaryOperator::LessEqual => ordering.is_le(),
+        }));
+    }
     let result = match operator {
         BinaryOperator::Equal | BinaryOperator::NotEqual => {
             if !same_value_type(&left, &right) {
@@ -875,6 +991,9 @@ fn ensure_value_type(
     let matches = match value {
         Value::Boolean(_) => matches!(expected.text.as_str(), "Bool" | "Boolean"),
         Value::Integer(_) => matches!(expected.text.as_str(), "Int" | "Integer"),
+        Value::Decimal { .. } => expected.text == "Decimal",
+        Value::Money { currency, .. } => crate::semantic::money_currency(&expected.text)
+            .is_some_and(|expected| expected.as_str() == currency),
         Value::Enum { type_name, .. } => {
             type_name == &expected.text && model.enums.contains_key(expected.text.as_str())
         }
@@ -886,6 +1005,28 @@ fn ensure_value_type(
             message: format!("value is not compatible with type '{}'", expected.text),
             span,
         })
+    }
+}
+
+/// Gives an Integer the field's Decimal or Money type. The checker only lets
+/// Integer constants reach such fields, so this never reinterprets a computed
+/// Integer as an amount.
+fn coerce(value: Value, type_name: &Name) -> Value {
+    let Value::Integer(integer) = value else {
+        return value;
+    };
+    if type_name.text == "Decimal" {
+        return Value::Decimal {
+            mantissa: i128::from(integer),
+            scale: 0,
+        };
+    }
+    match crate::semantic::money_currency(&type_name.text) {
+        Some(currency) => Value::Money {
+            currency: currency.as_str().to_owned(),
+            minor: integer,
+        },
+        None => value,
     }
 }
 
