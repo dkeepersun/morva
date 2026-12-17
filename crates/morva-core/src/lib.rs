@@ -27,7 +27,7 @@ pub use project::{
 };
 pub use simulate::{
     PhaseResult, SimulationFailure, SimulationOutcome, SimulationPhase, SimulationReport,
-    StateChange, Value, simulate, simulate_with_mode,
+    StateChange, StepReport, Value, simulate, simulate_with_mode,
 };
 
 pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {

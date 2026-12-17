@@ -326,6 +326,16 @@ fn collect_declaration_spans(declaration: &Declaration, spans: &mut Vec<Span>) {
             }
             spans.extend(item.soft_behaviors.iter().map(|behavior| behavior.span));
         }
+        Declaration::Dispatch(item) => {
+            for parameter in &item.parameters {
+                spans.extend([
+                    parameter.span,
+                    parameter.name.span,
+                    parameter.type_name.span,
+                ]);
+            }
+            spans.extend(item.handlers.iter().map(|handler| handler.span));
+        }
         Declaration::Scenario(item) => {
             for scenario_item in &item.items {
                 match scenario_item {

@@ -24,6 +24,7 @@ pub(crate) struct TypeIndex<'a> {
 
 struct ExecutableIndex<'a> {
     actions: HashMap<&'a str, Vec<&'a Action>>,
+    dispatches: HashMap<&'a str, Vec<&'a Dispatch>>,
     scenarios: HashMap<&'a str, Vec<&'a Scenario>>,
 }
 
@@ -167,6 +168,7 @@ pub(crate) fn check(document: &Document) -> Vec<Diagnostic> {
     check_global_type_ambiguities(&index, &mut diagnostics);
     let mut executables = ExecutableIndex {
         actions: HashMap::new(),
+        dispatches: HashMap::new(),
         scenarios: HashMap::new(),
     };
     collect_executables(&document.declarations, &mut executables);
@@ -189,6 +191,11 @@ fn collect_executables<'a>(declarations: &'a [Declaration], index: &mut Executab
                 .entry(&action.name.text)
                 .or_default()
                 .push(action),
+            Declaration::Dispatch(dispatch) => index
+                .dispatches
+                .entry(&dispatch.name.text)
+                .or_default()
+                .push(dispatch),
             Declaration::Scenario(scenario) => index
                 .scenarios
                 .entry(&scenario.name.text)
@@ -213,6 +220,26 @@ fn check_global_executable_ambiguities(
                     "MORVA3001",
                     format!("action name '{name}' is globally ambiguous"),
                     actions[1].name.span,
+                ),
+            ));
+        }
+    }
+    for (name, dispatches) in &index.dispatches {
+        // A dispatch shares the run-target namespace with actions.
+        let span = if dispatches.len() > 1 {
+            Some(dispatches[1].name.span)
+        } else if index.actions.contains_key(name) {
+            Some(dispatches[0].name.span)
+        } else {
+            None
+        };
+        if let Some(span) = span {
+            duplicates.push((
+                span.start,
+                Diagnostic::new(
+                    "MORVA3001",
+                    format!("run target name '{name}' is globally ambiguous"),
+                    span,
                 ),
             ));
         }
@@ -317,6 +344,9 @@ fn check_scope(
             Declaration::Scenario(scenario) => {
                 check_scenario(scenario, index, executables, diagnostics)
             }
+            Declaration::Dispatch(dispatch) => {
+                check_dispatch(dispatch, index, executables, diagnostics)
+            }
             Declaration::System(_) | Declaration::Container(_) => {}
         }
         check_scope(
@@ -340,55 +370,80 @@ fn check_scenario(
     diagnostics[first_scenario_diagnostic..].sort_by_key(|diagnostic| diagnostic.span.start);
 }
 
+/// The parameters of a run target: an action, or a dispatch whose handlers
+/// all share its parameter types.
+fn run_target<'a>(
+    run: &Run,
+    executables: &ExecutableIndex<'a>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<&'a [Parameter]> {
+    let name = run.action.text.as_str();
+    let actions = executables.actions.get(name);
+    let dispatches = executables.dispatches.get(name);
+    let parameters = match (actions, dispatches) {
+        (Some(actions), None) if actions.len() == 1 => &actions[0].parameters,
+        (None, Some(dispatches)) if dispatches.len() == 1 => &dispatches[0].parameters,
+        (None, None) => {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3006",
+                format!("unknown action '{name}'"),
+                run.action.span,
+            ));
+            return None;
+        }
+        _ => {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3006",
+                format!("action '{name}' is ambiguous"),
+                run.action.span,
+            ));
+            return None;
+        }
+    };
+    Some(parameters.as_slice())
+}
+
+/// Checks the scenario item order and every run.
+///
+/// Givens come before the first run. Each run starts a step whose expects
+/// follow it until the next run. A run argument names the same entity
+/// instance in every step, so it must bind the same entity type each time.
 fn check_scenario_items(
     scenario: &Scenario,
     types: &TypeIndex<'_>,
     executables: &ExecutableIndex<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut run_count = 0;
+    let mut runs = Vec::new();
     let mut expect_count = 0;
-    let mut seen_run = false;
-    let mut seen_expect = false;
     for item in &scenario.items {
         match item {
             ScenarioItem::Given(assignment) => {
-                if seen_run || seen_expect {
+                if !runs.is_empty() {
                     diagnostics.push(Diagnostic::new(
                         "MORVA3003",
-                        "given items must appear before run",
+                        "given items must appear before the first run",
                         assignment.span,
                     ));
                 }
             }
-            ScenarioItem::Run(run) => {
-                run_count += 1;
-                if seen_run || seen_expect {
-                    diagnostics.push(Diagnostic::new(
-                        "MORVA3004",
-                        "scenario must contain exactly one run before expects",
-                        run.span,
-                    ));
-                }
-                seen_run = true;
-            }
+            ScenarioItem::Run(run) => runs.push(run),
             ScenarioItem::Expect(expect) => {
                 expect_count += 1;
-                if !seen_run {
+                if runs.is_empty() {
                     diagnostics.push(Diagnostic::new(
                         "MORVA3005",
                         "expect items must appear after run",
                         expect.span,
                     ));
                 }
-                seen_expect = true;
             }
         }
     }
-    if run_count != 1 {
+    if runs.is_empty() {
         diagnostics.push(Diagnostic::new(
             "MORVA3004",
-            format!("scenario must contain exactly one run, found {run_count}"),
+            "scenario must contain at least one run",
             scenario.name.span,
         ));
     }
@@ -399,72 +454,72 @@ fn check_scenario_items(
             scenario.name.span,
         ));
     }
-    if run_count != 1 {
+    if runs.is_empty() {
         return;
     }
-    let run = scenario
-        .items
-        .iter()
-        .find_map(|item| match item {
-            ScenarioItem::Run(run) => Some(run),
-            _ => None,
-        })
-        .expect("one run");
-    let Some(actions) = executables.actions.get(run.action.text.as_str()) else {
-        diagnostics.push(Diagnostic::new(
-            "MORVA3006",
-            format!("unknown action '{}'", run.action.text),
-            run.action.span,
-        ));
-        return;
-    };
-    if actions.len() != 1 {
-        diagnostics.push(Diagnostic::new(
-            "MORVA3006",
-            format!("action '{}' is ambiguous", run.action.text),
-            run.action.span,
-        ));
-        return;
-    }
-    let action = actions[0];
-    if run.arguments.len() != action.parameters.len() {
-        diagnostics.push(Diagnostic::new(
-            "MORVA3007",
-            format!(
-                "action '{}' expects {} argument(s), found {}",
-                action.name.text,
-                action.parameters.len(),
-                run.arguments.len()
-            ),
-            run.span,
-        ));
-        return;
-    }
-    let mut arguments = HashMap::new();
+    let mut arguments: HashMap<&str, &Entity> = HashMap::new();
     let mut runtime_parameters = HashMap::new();
-    for (argument, parameter) in run.arguments.iter().zip(&action.parameters) {
-        if arguments.contains_key(argument.text.as_str()) {
-            diagnostics.push(Diagnostic::new(
-                "MORVA3008",
-                format!("run argument '{}' must be unique", argument.text),
-                argument.span,
-            ));
+    let mut resolved = true;
+    for run in runs {
+        let Some(parameters) = run_target(run, executables, diagnostics) else {
+            resolved = false;
             continue;
-        }
-        match resolve_type(&parameter.type_name, types) {
-            Some(ResolvedType::Entity(entity)) => {
-                arguments.insert(argument.text.as_str(), entity);
-                runtime_parameters.insert(argument.text.as_str(), parameter);
-            }
-            _ => diagnostics.push(Diagnostic::new(
-                "MORVA3009",
+        };
+        if run.arguments.len() != parameters.len() {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3007",
                 format!(
-                    "action parameter '{}' must have an entity type for simulation",
-                    parameter.name.text
+                    "action '{}' expects {} argument(s), found {}",
+                    run.action.text,
+                    parameters.len(),
+                    run.arguments.len()
                 ),
                 run.span,
-            )),
+            ));
+            resolved = false;
+            continue;
         }
+        let mut seen = HashSet::new();
+        for (argument, parameter) in run.arguments.iter().zip(parameters) {
+            if !seen.insert(argument.text.as_str()) {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA3008",
+                    format!("run argument '{}' must be unique", argument.text),
+                    argument.span,
+                ));
+                continue;
+            }
+            match resolve_type(&parameter.type_name, types) {
+                Some(ResolvedType::Entity(entity)) => match arguments.get(argument.text.as_str()) {
+                    Some(previous) if !std::ptr::eq(*previous, entity) => {
+                        diagnostics.push(Diagnostic::new(
+                                "MORVA3016",
+                                format!(
+                                    "run argument '{}' is bound to entity '{}' in an earlier run, not '{}'",
+                                    argument.text, previous.name.text, entity.name.text
+                                ),
+                                argument.span,
+                            ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        arguments.insert(argument.text.as_str(), entity);
+                        runtime_parameters.insert(argument.text.as_str(), parameter);
+                    }
+                },
+                _ => diagnostics.push(Diagnostic::new(
+                    "MORVA3009",
+                    format!(
+                        "action parameter '{}' must have an entity type for simulation",
+                        parameter.name.text
+                    ),
+                    run.span,
+                )),
+            }
+        }
+    }
+    if !resolved {
+        return;
     }
     let empty_fields = HashMap::new();
     for item in &scenario.items {
@@ -482,6 +537,107 @@ fn check_scenario_items(
             ScenarioItem::Run(_) => {}
         }
     }
+}
+
+/// A dispatch takes entity parameters and lists distinct, known handler
+/// actions whose parameter types match its own, position by position.
+fn check_dispatch(
+    dispatch: &Dispatch,
+    types: &TypeIndex<'_>,
+    executables: &ExecutableIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let first = diagnostics.len();
+    let mut names = HashSet::new();
+    for parameter in &dispatch.parameters {
+        if !names.insert(parameter.name.text.as_str()) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2006",
+                format!(
+                    "duplicate parameter '{}' in dispatch '{}'",
+                    parameter.name.text, dispatch.name.text
+                ),
+                parameter.name.span,
+            ));
+        }
+        check_type_name(&parameter.type_name, types, diagnostics);
+        if !matches!(
+            resolve_type(&parameter.type_name, types),
+            Some(ResolvedType::Entity(_)) | None
+        ) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3009",
+                format!(
+                    "dispatch parameter '{}' must have an entity type",
+                    parameter.name.text
+                ),
+                parameter.type_name.span,
+            ));
+        }
+    }
+    if dispatch.handlers.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            "MORVA3015",
+            format!(
+                "dispatch '{}' must list at least one handler",
+                dispatch.name.text
+            ),
+            dispatch.name.span,
+        ));
+    }
+    let mut handlers = HashSet::new();
+    for handler in &dispatch.handlers {
+        if !handlers.insert(handler.text.as_str()) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3015",
+                format!(
+                    "duplicate handler '{}' in dispatch '{}'",
+                    handler.text, dispatch.name.text
+                ),
+                handler.span,
+            ));
+            continue;
+        }
+        let Some(actions) = executables.actions.get(handler.text.as_str()) else {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3013",
+                format!("unknown handler action '{}'", handler.text),
+                handler.span,
+            ));
+            continue;
+        };
+        if actions.len() != 1 {
+            continue; // MORVA3001 already reports the ambiguity.
+        }
+        let action = actions[0];
+        let matches = action.parameters.len() == dispatch.parameters.len()
+            && action
+                .parameters
+                .iter()
+                .zip(&dispatch.parameters)
+                .all(|(left, right)| left.type_name.text == right.type_name.text);
+        if !matches {
+            let signature = |parameters: &[Parameter]| {
+                parameters
+                    .iter()
+                    .map(|parameter| parameter.type_name.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            diagnostics.push(Diagnostic::new(
+                "MORVA3014",
+                format!(
+                    "handler '{}' takes ({}) but dispatch '{}' takes ({})",
+                    handler.text,
+                    signature(&action.parameters),
+                    dispatch.name.text,
+                    signature(&dispatch.parameters)
+                ),
+                handler.span,
+            ));
+        }
+    }
+    diagnostics[first..].sort_by_key(|diagnostic| diagnostic.span.start);
 }
 
 fn check_given(

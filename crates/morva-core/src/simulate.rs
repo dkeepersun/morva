@@ -90,6 +90,44 @@ pub struct SimulationFailure {
     pub phase: SimulationPhase,
     pub message: String,
     pub span: Span,
+    /// 1-based index of the run whose step failed; `None` when the givens
+    /// failed before any step ran.
+    pub step: Option<usize>,
+}
+
+/// One `run` of a scenario and the expects that follow it.
+///
+/// A step is a trial on a copy of the previous step's committed state. Only
+/// an accepted step's post-state reaches the next step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepReport {
+    /// 1-based position of the run in the scenario.
+    pub index: usize,
+    /// The run target as written: an action or a dispatch.
+    pub run: String,
+    /// The action that ran. For a dispatch this is the one enabled handler,
+    /// or `None` when no single handler was enabled.
+    pub action: Option<String>,
+    /// Action phases from initial invariants through this step's expects.
+    pub phases: Vec<PhaseResult>,
+    pub changes: Vec<StateChange>,
+    /// Committed state the step started from.
+    pub initial: BTreeMap<String, Value>,
+    /// Attempted state when the step stopped.
+    pub state: BTreeMap<String, Value>,
+    pub outcome: SimulationOutcome,
+    pub failure: Option<SimulationFailure>,
+}
+
+impl StepReport {
+    /// The state the next step may read: the post-state of an accepted step
+    /// or the unchanged pre-state of a rejected one.
+    pub fn committed_state(&self) -> &BTreeMap<String, Value> {
+        match self.outcome {
+            SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed => &self.state,
+            SimulationOutcome::Rejected | SimulationOutcome::InvalidScenario => &self.initial,
+        }
+    }
 }
 
 /// What a simulation run means for the action's state transition.
@@ -145,10 +183,13 @@ impl SimulationOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulationReport {
     pub scenario: String,
+    /// The action of the last attempted step (the run target's name when a
+    /// dispatch selected no handler or no step ran).
     pub action: String,
+    /// The givens phase followed by the last attempted step's phases.
     pub phases: Vec<PhaseResult>,
-    /// Effects that were attempted, in order. They are committed only when
-    /// [`Self::committed_state`] reflects them.
+    /// Effects that were attempted across all steps, in order. They are
+    /// committed only when [`Self::committed_state`] reflects them.
     pub changes: Vec<StateChange>,
     /// Pre-state established by the scenario givens.
     pub initial: BTreeMap<String, Value>,
@@ -157,6 +198,9 @@ pub struct SimulationReport {
     pub state: BTreeMap<String, Value>,
     pub outcome: SimulationOutcome,
     pub failure: Option<SimulationFailure>,
+    /// Every attempted step in order. Simulation stops at the first step
+    /// that is not committed; later runs do not appear.
+    pub steps: Vec<StepReport>,
 }
 
 impl SimulationReport {
@@ -173,22 +217,32 @@ impl SimulationReport {
         )
     }
 
-    /// The only state a later step may read: the post-state of an accepted
-    /// transition, the unchanged pre-state of a rejected one, or `None` when
-    /// the scenario never established a pre-state.
+    /// The only state a later step may read: the post-state of the last
+    /// accepted transition, the unchanged pre-state of a rejected step, or
+    /// `None` when the scenario never established a pre-state.
     pub fn committed_state(&self) -> Option<&BTreeMap<String, Value>> {
         match self.outcome {
             SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed => {
                 Some(&self.state)
             }
-            SimulationOutcome::Rejected => Some(&self.initial),
+            SimulationOutcome::Rejected => Some(
+                self.steps
+                    .last()
+                    .map_or(&self.initial, |step| &step.initial),
+            ),
             SimulationOutcome::InvalidScenario => None,
         }
+    }
+
+    /// 1-based index of the first step that was not committed.
+    pub fn failed_step(&self) -> Option<usize> {
+        self.failure.as_ref().and_then(|failure| failure.step)
     }
 }
 
 struct Model<'a> {
     actions: HashMap<&'a str, Vec<&'a Action>>,
+    dispatches: HashMap<&'a str, Vec<&'a Dispatch>>,
     scenarios: HashMap<&'a str, Vec<&'a Scenario>>,
     entities: HashMap<&'a str, Vec<&'a Entity>>,
     enums: HashMap<&'a str, Vec<&'a Enum>>,
@@ -230,6 +284,7 @@ pub fn simulate_with_mode(
     }
     let mut model = Model {
         actions: HashMap::new(),
+        dispatches: HashMap::new(),
         scenarios: HashMap::new(),
         entities: HashMap::new(),
         enums: HashMap::new(),
@@ -250,82 +305,76 @@ pub fn simulate_with_mode(
         ));
     }
     let scenario = scenarios[0];
-    let run = scenario
+    let runs = scenario
         .items
         .iter()
-        .find_map(|item| match item {
+        .filter_map(|item| match item {
             ScenarioItem::Run(run) => Some(run),
             _ => None,
         })
-        .ok_or_else(|| {
+        .collect::<Vec<_>>();
+    if runs.is_empty() {
+        return Err(Diagnostic::new(
+            "MORVA4002",
+            "scenario has no runnable action",
+            scenario.name.span,
+        ));
+    }
+    let mut targets = Vec::new();
+    for run in &runs {
+        targets.push(resolve_target(run, &model)?);
+    }
+    if mode == CheckMode::Strict {
+        for target in &targets {
+            for action in target.candidates() {
+                if let Some(behavior) = action
+                    .soft_behaviors
+                    .iter()
+                    .find(|behavior| behavior.kind.is_critical())
+                {
+                    return Err(Diagnostic::new(
+                        "MORVA4004",
+                        format!(
+                            "strict mode: action '{}' declares critical soft behavior '{}' that simulation does not execute",
+                            action.name.text,
+                            behavior.kind.as_str()
+                        ),
+                        behavior.span,
+                    ));
+                }
+            }
+        }
+    }
+    // Every run argument names one entity instance for the whole scenario.
+    let mut scenario_bindings: Vec<Binding<'_>> = Vec::new();
+    for (run, target) in runs.iter().zip(&targets) {
+        let bindings = build_bindings(target.parameters(), run, &model).ok_or_else(|| {
             Diagnostic::new(
-                "MORVA4002",
-                "scenario has no runnable action",
-                scenario.name.span,
+                "MORVA4003",
+                "scenario action binding is not simulatable",
+                run.span,
             )
         })?;
-    let actions = model.actions.get(run.action.text.as_str()).ok_or_else(|| {
-        Diagnostic::new(
-            "MORVA4002",
-            format!("unknown action '{}'", run.action.text),
-            run.action.span,
-        )
-    })?;
-    if actions.len() != 1 {
-        return Err(Diagnostic::new(
-            "MORVA4002",
-            format!("action '{}' is ambiguous", run.action.text),
-            run.action.span,
-        ));
+        for binding in bindings {
+            if !scenario_bindings
+                .iter()
+                .any(|known| known.argument.text == binding.argument.text)
+            {
+                scenario_bindings.push(binding);
+            }
+        }
     }
-    let action = actions[0];
-    if mode == CheckMode::Strict
-        && let Some(behavior) = action
-            .soft_behaviors
-            .iter()
-            .find(|behavior| behavior.kind.is_critical())
-    {
-        return Err(Diagnostic::new(
-            "MORVA4004",
-            format!(
-                "strict mode: action '{}' declares critical soft behavior '{}' that simulation does not execute",
-                action.name.text,
-                behavior.kind.as_str()
-            ),
-            behavior.span,
-        ));
-    }
-    let bindings = build_bindings(action, run, &model).ok_or_else(|| {
-        Diagnostic::new(
-            "MORVA4003",
-            "scenario action binding is not simulatable",
-            run.span,
-        )
-    })?;
-    let aliases = bindings
-        .iter()
-        .map(|binding| {
-            (
-                binding.parameter.name.text.as_str(),
-                binding.argument.text.as_str(),
-            )
-        })
-        .collect();
-    let action_context = EvaluationContext {
-        aliases,
-        entity_argument: None,
-        entity: None,
-    };
     let scenario_context = EvaluationContext::default();
     let mut report = SimulationReport {
         scenario: scenario.name.text.clone(),
-        action: action.name.text.clone(),
+        action: targets[0].display_action(),
         phases: Vec::new(),
         changes: Vec::new(),
         initial: BTreeMap::new(),
         state: BTreeMap::new(),
         outcome: SimulationOutcome::Committed,
         failure: None,
+        steps: Vec::new(),
     };
 
     for item in &scenario.items {
@@ -338,7 +387,7 @@ pub fn simulate_with_mode(
                     assignment.span,
                 ));
             }
-            let Some(field) = scenario_field(&assignment.target, &bindings) else {
+            let Some(field) = scenario_field(&assignment.target, &scenario_bindings) else {
                 return Ok(fail(
                     report,
                     SimulationPhase::Givens,
@@ -376,90 +425,310 @@ pub fn simulate_with_mode(
             report.state.insert(path, value);
         }
     }
-    pass(&mut report, SimulationPhase::Givens);
     report.initial = report.state.clone();
+    let givens = PhaseResult {
+        phase: SimulationPhase::Givens,
+        passed: true,
+    };
 
-    for binding in &bindings {
+    // Expects belong to the run that precedes them.
+    let mut step_expects: Vec<Vec<&Expr>> = vec![Vec::new(); runs.len()];
+    let mut current = None;
+    for item in &scenario.items {
+        match item {
+            ScenarioItem::Run(_) => current = Some(current.map_or(0, |index| index + 1)),
+            ScenarioItem::Expect(expression) => {
+                if let Some(index) = current {
+                    step_expects[index].push(expression);
+                }
+            }
+            ScenarioItem::Given(_) => {}
+        }
+    }
+
+    let mut committed = report.initial.clone();
+    for (position, ((run, target), expects)) in
+        runs.iter().zip(&targets).zip(&step_expects).enumerate()
+    {
+        let step = run_step(position + 1, run, target, expects, committed, &model);
+        report.changes.extend(step.changes.iter().cloned());
+        report.state = step.state.clone();
+        report.action = step
+            .action
+            .clone()
+            .unwrap_or_else(|| run.action.text.clone());
+        report.phases = std::iter::once(givens.clone())
+            .chain(step.phases.iter().cloned())
+            .collect();
+        committed = step.committed_state().clone();
+        let stop = step.outcome != SimulationOutcome::Committed;
+        if stop {
+            report.outcome = step.outcome;
+            report.failure = step.failure.clone();
+        }
+        report.steps.push(step);
+        if stop {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+/// What a `run` names: one action, or a dispatch over handler actions.
+enum Target<'a> {
+    Action(&'a Action),
+    Dispatch(&'a Dispatch, Vec<&'a Action>),
+}
+
+impl<'a> Target<'a> {
+    fn parameters(&self) -> &'a [Parameter] {
+        match self {
+            Self::Action(action) => &action.parameters,
+            Self::Dispatch(dispatch, _) => &dispatch.parameters,
+        }
+    }
+
+    fn candidates(&self) -> Vec<&'a Action> {
+        match self {
+            Self::Action(action) => vec![action],
+            Self::Dispatch(_, handlers) => handlers.clone(),
+        }
+    }
+
+    fn display_action(&self) -> String {
+        match self {
+            Self::Action(action) => action.name.text.clone(),
+            Self::Dispatch(dispatch, _) => dispatch.name.text.clone(),
+        }
+    }
+}
+
+fn resolve_target<'a>(run: &Run, model: &Model<'a>) -> Result<Target<'a>, Diagnostic> {
+    let name = run.action.text.as_str();
+    let unique = |count: usize| {
+        if count == 1 {
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                "MORVA4002",
+                format!("action '{name}' is ambiguous"),
+                run.action.span,
+            ))
+        }
+    };
+    if let Some(actions) = model.actions.get(name) {
+        unique(actions.len() + model.dispatches.get(name).map_or(0, Vec::len))?;
+        return Ok(Target::Action(actions[0]));
+    }
+    let Some(dispatches) = model.dispatches.get(name) else {
+        return Err(Diagnostic::new(
+            "MORVA4002",
+            format!("unknown action '{name}'"),
+            run.action.span,
+        ));
+    };
+    unique(dispatches.len())?;
+    let dispatch = dispatches[0];
+    let mut handlers = Vec::new();
+    for handler in &dispatch.handlers {
+        match model.actions.get(handler.text.as_str()) {
+            Some(actions) if actions.len() == 1 => handlers.push(actions[0]),
+            _ => {
+                return Err(Diagnostic::new(
+                    "MORVA4002",
+                    format!("handler '{}' is not a unique action", handler.text),
+                    handler.span,
+                ));
+            }
+        }
+    }
+    Ok(Target::Dispatch(dispatch, handlers))
+}
+
+fn action_context<'a>(bindings: &[Binding<'a>]) -> EvaluationContext<'a> {
+    EvaluationContext {
+        aliases: bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.parameter.name.text.as_str(),
+                    binding.argument.text.as_str(),
+                )
+            })
+            .collect(),
+        entity_argument: None,
+        entity: None,
+    }
+}
+
+/// Picks the one dispatch handler whose `requires` and action `invariant`
+/// clauses hold on the committed state. An evaluation error is reported, not
+/// treated as a disabled handler.
+fn select_handler<'a>(
+    run: &'a Run,
+    dispatch: &Dispatch,
+    handlers: &[&'a Action],
+    state: &BTreeMap<String, Value>,
+    model: &Model<'a>,
+) -> Result<&'a Action, RuntimeError> {
+    let mut enabled = Vec::new();
+    for handler in handlers {
+        let bindings = build_bindings(&handler.parameters, run, model).ok_or(RuntimeError {
+            message: format!("handler '{}' binding is not simulatable", handler.name.text),
+            span: run.span,
+        })?;
+        let context = action_context(&bindings);
+        let mut holds = true;
+        for expression in action_predicates(handler, &[ClauseKind::Requires, ClauseKind::Invariant])
+        {
+            match evaluate_value(expression, None, &context, state, model) {
+                Ok(Value::Boolean(true)) => {}
+                Ok(Value::Boolean(false)) => {
+                    holds = false;
+                    break;
+                }
+                Ok(_) => {
+                    return Err(RuntimeError {
+                        message: "predicate did not evaluate to Boolean".to_owned(),
+                        span: expression.span,
+                    });
+                }
+                Err(error) => {
+                    return Err(RuntimeError {
+                        message: format!("handler '{}': {}", handler.name.text, error.message),
+                        span: error.span,
+                    });
+                }
+            }
+        }
+        if holds {
+            enabled.push(*handler);
+        }
+    }
+    match enabled.as_slice() {
+        [action] => Ok(action),
+        [] => Err(RuntimeError {
+            message: format!("no handler of dispatch '{}' is enabled", dispatch.name.text),
+            span: run.span,
+        }),
+        many => Err(RuntimeError {
+            message: format!(
+                "dispatch '{}' is ambiguous: handlers {} are all enabled",
+                dispatch.name.text,
+                many.iter()
+                    .map(|action| action.name.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            span: run.span,
+        }),
+    }
+}
+
+fn run_step<'a>(
+    index: usize,
+    run: &'a Run,
+    target: &Target<'a>,
+    expects: &[&Expr],
+    pre_state: BTreeMap<String, Value>,
+    model: &Model<'a>,
+) -> StepReport {
+    let mut step = StepReport {
+        index,
+        run: run.action.text.clone(),
+        action: match target {
+            Target::Action(action) => Some(action.name.text.clone()),
+            Target::Dispatch(..) => None,
+        },
+        phases: Vec::new(),
+        changes: Vec::new(),
+        initial: pre_state.clone(),
+        state: pre_state,
+        outcome: SimulationOutcome::Committed,
+        failure: None,
+    };
+    let scenario_context = EvaluationContext::default();
+    let entity_bindings = build_bindings(target.parameters(), run, model).expect("resolved");
+    for binding in &entity_bindings {
         let context = EvaluationContext {
             aliases: HashMap::new(),
             entity_argument: Some(&binding.argument.text),
             entity: Some(binding.entity),
         };
         for invariant in &binding.entity.invariants {
-            if let Err(error) = require_true(invariant, &context, &report.state, &model) {
-                return Ok(fail(
-                    report,
-                    SimulationPhase::InitialInvariants,
-                    error.message,
-                    error.span,
-                ));
+            if let Err(error) = require_true(invariant, &context, &step.state, model) {
+                return step_fail(step, SimulationPhase::InitialInvariants, error);
             }
         }
     }
-    pass(&mut report, SimulationPhase::InitialInvariants);
+    step_pass(&mut step, SimulationPhase::InitialInvariants);
+
+    let action = match target {
+        Target::Action(action) => *action,
+        Target::Dispatch(dispatch, handlers) => {
+            match select_handler(run, dispatch, handlers, &step.state, model) {
+                Ok(action) => {
+                    step.action = Some(action.name.text.clone());
+                    action
+                }
+                Err(error) => return step_fail(step, SimulationPhase::Requires, error),
+            }
+        }
+    };
+    let bindings = build_bindings(&action.parameters, run, model).expect("resolved");
+    let action_context = action_context(&bindings);
 
     for expression in action_predicates(action, &[ClauseKind::Requires, ClauseKind::Invariant]) {
-        if let Err(error) = require_true(expression, &action_context, &report.state, &model) {
-            return Ok(fail(
-                report,
-                SimulationPhase::Requires,
-                error.message,
-                error.span,
-            ));
+        if let Err(error) = require_true(expression, &action_context, &step.state, model) {
+            return step_fail(step, SimulationPhase::Requires, error);
         }
     }
-    pass(&mut report, SimulationPhase::Requires);
+    step_pass(&mut step, SimulationPhase::Requires);
 
     for assignment in action_effects(action) {
         let Some((path, field)) = action_field(&assignment.target, &bindings) else {
-            return Ok(fail(
-                report,
+            return step_fail(
+                step,
                 SimulationPhase::Effects,
-                "effect target is not a directly bound entity field",
-                assignment.target.span,
-            ));
+                RuntimeError {
+                    message: "effect target is not a directly bound entity field".to_owned(),
+                    span: assignment.target.span,
+                },
+            );
         };
         let value = match evaluate_value(
             &assignment.value,
             Some(&field.type_name),
             &action_context,
-            &report.state,
-            &model,
+            &step.state,
+            model,
         ) {
             Ok(value) => value,
-            Err(error) => {
-                return Ok(fail(
-                    report,
-                    SimulationPhase::Effects,
-                    error.message,
-                    error.span,
-                ));
-            }
+            Err(error) => return step_fail(step, SimulationPhase::Effects, error),
         };
         let value = coerce(value, &field.type_name);
         if assignment.operator == AssignmentOperator::Set
             && let Err(error) =
-                ensure_value_type(&value, &field.type_name, &model, assignment.value.span)
+                ensure_value_type(&value, &field.type_name, model, assignment.value.span)
         {
-            return Ok(fail(
-                report,
-                SimulationPhase::Effects,
-                error.message,
-                error.span,
-            ));
+            return step_fail(step, SimulationPhase::Effects, error);
         }
-        let before = report.state.get(&path).cloned();
+        let before = step.state.get(&path).cloned();
         let after = match assignment.operator {
             AssignmentOperator::Set => value,
             AssignmentOperator::Add | AssignmentOperator::Subtract => {
                 let Some(current) = before.as_ref().filter(|value| numeric::is_numeric(value))
                 else {
-                    return Ok(fail(
-                        report,
+                    return step_fail(
+                        step,
                         SimulationPhase::Effects,
-                        format!("uninitialized or non-numeric compound target '{path}'"),
-                        assignment.target.span,
-                    ));
+                        RuntimeError {
+                            message: format!(
+                                "uninitialized or non-numeric compound target '{path}'"
+                            ),
+                            span: assignment.target.span,
+                        },
+                    );
                 };
                 let result = numeric::add(
                     current,
@@ -468,87 +737,89 @@ pub fn simulate_with_mode(
                 )
                 .map(|result| coerce(result, &field.type_name))
                 .and_then(|result| {
-                    ensure_value_type(&result, &field.type_name, &model, assignment.span)
+                    ensure_value_type(&result, &field.type_name, model, assignment.span)
                         .map(|()| result)
                         .map_err(|error| error.message)
                 });
                 match result {
                     Ok(result) => result,
                     Err(message) => {
-                        return Ok(fail(
-                            report,
+                        return step_fail(
+                            step,
                             SimulationPhase::Effects,
-                            message,
-                            assignment.span,
-                        ));
+                            RuntimeError {
+                                message,
+                                span: assignment.span,
+                            },
+                        );
                     }
                 }
             }
         };
-        report.state.insert(path.clone(), after.clone());
-        report.changes.push(StateChange {
+        step.state.insert(path.clone(), after.clone());
+        step.changes.push(StateChange {
             path,
             before,
             after,
         });
     }
-    pass(&mut report, SimulationPhase::Effects);
+    step_pass(&mut step, SimulationPhase::Effects);
 
     for expression in action_predicates(action, &[ClauseKind::Invariant]) {
-        if let Err(error) = require_true(expression, &action_context, &report.state, &model) {
-            return Ok(fail(
-                report,
-                SimulationPhase::FinalInvariants,
-                error.message,
-                error.span,
-            ));
+        if let Err(error) = require_true(expression, &action_context, &step.state, model) {
+            return step_fail(step, SimulationPhase::FinalInvariants, error);
         }
     }
-    for binding in &bindings {
+    for binding in &entity_bindings {
         let context = EvaluationContext {
             aliases: HashMap::new(),
             entity_argument: Some(&binding.argument.text),
             entity: Some(binding.entity),
         };
         for invariant in &binding.entity.invariants {
-            if let Err(error) = require_true(invariant, &context, &report.state, &model) {
-                return Ok(fail(
-                    report,
-                    SimulationPhase::FinalInvariants,
-                    error.message,
-                    error.span,
-                ));
+            if let Err(error) = require_true(invariant, &context, &step.state, model) {
+                return step_fail(step, SimulationPhase::FinalInvariants, error);
             }
         }
     }
-    pass(&mut report, SimulationPhase::FinalInvariants);
+    step_pass(&mut step, SimulationPhase::FinalInvariants);
 
     for expression in action_predicates(action, &[ClauseKind::Ensures]) {
-        if let Err(error) = require_true(expression, &action_context, &report.state, &model) {
-            return Ok(fail(
-                report,
-                SimulationPhase::Ensures,
-                error.message,
-                error.span,
-            ));
+        if let Err(error) = require_true(expression, &action_context, &step.state, model) {
+            return step_fail(step, SimulationPhase::Ensures, error);
         }
     }
-    pass(&mut report, SimulationPhase::Ensures);
+    step_pass(&mut step, SimulationPhase::Ensures);
 
-    for item in &scenario.items {
-        if let ScenarioItem::Expect(expression) = item
-            && let Err(error) = require_true(expression, &scenario_context, &report.state, &model)
-        {
-            return Ok(fail(
-                report,
-                SimulationPhase::Expects,
-                error.message,
-                error.span,
-            ));
+    for expression in expects {
+        if let Err(error) = require_true(expression, &scenario_context, &step.state, model) {
+            return step_fail(step, SimulationPhase::Expects, error);
         }
     }
-    pass(&mut report, SimulationPhase::Expects);
-    Ok(report)
+    step_pass(&mut step, SimulationPhase::Expects);
+    step
+}
+
+fn step_pass(step: &mut StepReport, phase: SimulationPhase) {
+    step.phases.push(PhaseResult {
+        phase,
+        passed: true,
+    });
+}
+
+fn step_fail(mut step: StepReport, phase: SimulationPhase, error: RuntimeError) -> StepReport {
+    step.phases.push(PhaseResult {
+        phase,
+        passed: false,
+    });
+    step.outcome = SimulationOutcome::of_failed_phase(phase);
+    step.failure = Some(SimulationFailure {
+        phase,
+        message: error.message,
+        span: error.span,
+        step: Some(step.index),
+    });
+    step
 }
 
 fn collect_model<'a>(declarations: &'a [Declaration], model: &mut Model<'a>) {
@@ -559,6 +830,11 @@ fn collect_model<'a>(declarations: &'a [Declaration], model: &mut Model<'a>) {
                 .entry(&action.name.text)
                 .or_default()
                 .push(action),
+            Declaration::Dispatch(dispatch) => model
+                .dispatches
+                .entry(&dispatch.name.text)
+                .or_default()
+                .push(dispatch),
             Declaration::Scenario(scenario) => model
                 .scenarios
                 .entry(&scenario.name.text)
@@ -581,15 +857,14 @@ fn collect_model<'a>(declarations: &'a [Declaration], model: &mut Model<'a>) {
 }
 
 fn build_bindings<'a>(
-    action: &'a Action,
+    parameters: &'a [Parameter],
     run: &'a Run,
     model: &Model<'a>,
 ) -> Option<Vec<Binding<'a>>> {
-    if action.parameters.len() != run.arguments.len() {
+    if parameters.len() != run.arguments.len() {
         return None;
     }
-    action
-        .parameters
+    parameters
         .iter()
         .zip(&run.arguments)
         .map(|(parameter, argument)| {
@@ -1082,13 +1357,6 @@ fn enum_member_value(
     })
 }
 
-fn pass(report: &mut SimulationReport, phase: SimulationPhase) {
-    report.phases.push(PhaseResult {
-        phase,
-        passed: true,
-    });
-}
-
 fn fail(
     mut report: SimulationReport,
     phase: SimulationPhase,
@@ -1104,6 +1372,7 @@ fn fail(
         phase,
         message: message.into(),
         span,
+        step: None,
     });
     report
 }
@@ -1127,6 +1396,7 @@ mod tests {
         let state = BTreeMap::new();
         let model = Model {
             actions: HashMap::new(),
+            dispatches: HashMap::new(),
             scenarios: HashMap::new(),
             entities: HashMap::new(),
             enums: HashMap::new(),
@@ -1154,6 +1424,7 @@ mod tests {
     fn runtime_effect_guard_preserves_expected_field_type() {
         let model = Model {
             actions: HashMap::new(),
+            dispatches: HashMap::new(),
             scenarios: HashMap::new(),
             entities: HashMap::new(),
             enums: HashMap::new(),

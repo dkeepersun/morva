@@ -369,8 +369,12 @@ fn scenario_structure_is_checked() {
     let no_expect = "system Test { action A {} scenario Broken { run A() } }";
     assert!(diagnostic_codes(no_expect).contains(&"MORVA3005"));
 
-    let multiple_run = "system Test {\n  action A {}\n  scenario Broken {\n    run A()\n    run A()\n    expect true\n  }\n}";
-    assert!(diagnostic_codes(multiple_run).contains(&"MORVA3004"));
+    // Several runs are steps; each run's expects follow it.
+    let multiple_run = "system Test {\n  action A {}\n  scenario Steps {\n    run A()\n    run A()\n    expect true\n  }\n}";
+    assert!(diagnostic_codes(multiple_run).is_empty());
+
+    let given_between_runs = "system Test {\n  entity E { n: Integer }\n  action A(e: E) {}\n  scenario Broken {\n    run A(e)\n    given e.n = 1\n    run A(e)\n    expect true\n  }\n}";
+    assert!(diagnostic_codes(given_between_runs).contains(&"MORVA3003"));
 
     let wrong_order = "system Test {\n  action A {}\n  scenario Broken {\n    expect true\n    run A()\n    given x.y = 1\n  }\n}";
     let codes = diagnostic_codes(wrong_order);

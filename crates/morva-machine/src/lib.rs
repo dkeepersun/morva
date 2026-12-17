@@ -473,6 +473,42 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                 ),
             ),
         ]),
+        Declaration::Dispatch(dispatch) => Json::Object(vec![
+            ("kind", Json::string("dispatch")),
+            ("name", Json::string(&dispatch.name.text)),
+            ("location", model.locate(dispatch.span)),
+            (
+                "parameters",
+                Json::Array(
+                    dispatch
+                        .parameters
+                        .iter()
+                        .map(|parameter| {
+                            Json::Object(vec![
+                                ("name", Json::string(&parameter.name.text)),
+                                ("type", Json::string(&parameter.type_name.text)),
+                                ("location", model.locate(parameter.span)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "handlers",
+                Json::Array(
+                    dispatch
+                        .handlers
+                        .iter()
+                        .map(|handler| {
+                            Json::Object(vec![
+                                ("name", Json::string(&handler.text)),
+                                ("location", model.locate(handler.span)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
         Declaration::Scenario(scenario) => Json::Object(vec![
             ("kind", Json::string("scenario")),
             ("name", Json::string(&scenario.name.text)),
@@ -896,41 +932,39 @@ pub fn simulate_report_with_mode(
             _ => None,
         })
         .expect("checked document has one system");
-    let phases = Json::Array(
-        SimulationPhase::ALL
-            .iter()
-            .map(|phase| {
-                let status = report
-                    .phases
-                    .iter()
-                    .find(|result| result.phase == *phase)
-                    .map_or(
+    let phases_json = |results: &[morva_core::PhaseResult], all: &[SimulationPhase]| {
+        Json::Array(
+            all.iter()
+                .map(|phase| {
+                    let status = results.iter().find(|result| result.phase == *phase).map_or(
                         "not_run",
                         |result| if result.passed { "passed" } else { "failed" },
                     );
-                Json::Object(vec![
-                    ("phase", Json::string(phase.as_str())),
-                    ("status", Json::string(status)),
-                ])
-            })
-            .collect(),
-    );
-    let changes = Json::Array(
-        report
-            .changes
-            .iter()
-            .map(|change| {
-                Json::Object(vec![
-                    ("path", Json::string(&change.path)),
-                    (
-                        "before",
-                        change.before.as_ref().map_or(Json::Null, value_json),
-                    ),
-                    ("after", value_json(&change.after)),
-                ])
-            })
-            .collect(),
-    );
+                    Json::Object(vec![
+                        ("phase", Json::string(phase.as_str())),
+                        ("status", Json::string(status)),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    let changes_json = |changes: &[morva_core::StateChange]| {
+        Json::Array(
+            changes
+                .iter()
+                .map(|change| {
+                    Json::Object(vec![
+                        ("path", Json::string(&change.path)),
+                        (
+                            "before",
+                            change.before.as_ref().map_or(Json::Null, value_json),
+                        ),
+                        ("after", value_json(&change.after)),
+                    ])
+                })
+                .collect(),
+        )
+    };
     let state_json = |state: &std::collections::BTreeMap<String, Value>| {
         Json::Array(
             state
@@ -944,17 +978,50 @@ pub fn simulate_report_with_mode(
                 .collect(),
         )
     };
-    let state = state_json(&report.state);
-    let initial_state = state_json(&report.initial);
-    let committed_state = report.committed_state().map_or(Json::Null, state_json);
-    let failure = match &report.failure {
+    let failure_json = |failure: &Option<morva_core::SimulationFailure>| match failure {
         None => Json::Null,
         Some(failure) => Json::Object(vec![
             ("phase", Json::string(failure.phase.as_str())),
             ("message", Json::string(&failure.message)),
             ("location", model.locate(failure.span)),
+            (
+                "step",
+                failure
+                    .step
+                    .map_or(Json::Null, |step| Json::UInt(step as u64)),
+            ),
         ]),
     };
+    let phases = phases_json(&report.phases, &SimulationPhase::ALL);
+    let changes = changes_json(&report.changes);
+    let state = state_json(&report.state);
+    let initial_state = state_json(&report.initial);
+    let committed_state = report.committed_state().map_or(Json::Null, state_json);
+    let failure = failure_json(&report.failure);
+    let steps = Json::Array(
+        report
+            .steps
+            .iter()
+            .map(|step| {
+                Json::Object(vec![
+                    ("index", Json::UInt(step.index as u64)),
+                    ("run", Json::string(&step.run)),
+                    (
+                        "action",
+                        step.action.as_deref().map_or(Json::Null, Json::string),
+                    ),
+                    (
+                        "phases",
+                        phases_json(&step.phases, &SimulationPhase::ALL[1..]),
+                    ),
+                    ("changes", changes_json(&step.changes)),
+                    ("outcome", Json::string(step.outcome.as_str())),
+                    ("committed_state", state_json(step.committed_state())),
+                    ("failure", failure_json(&step.failure)),
+                ])
+            })
+            .collect(),
+    );
     let success = report.succeeded();
     SimulateOutcome::Report {
         success,
@@ -970,6 +1037,13 @@ pub fn simulate_report_with_mode(
             ("initial_state", initial_state),
             ("committed_state", committed_state),
             ("failure", failure),
+            (
+                "failed_step",
+                report
+                    .failed_step()
+                    .map_or(Json::Null, |step| Json::UInt(step as u64)),
+            ),
+            ("steps", steps),
         ]),
     }
 }

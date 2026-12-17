@@ -3,7 +3,7 @@ use crate::ast::*;
 use crate::lexer::{Token, TokenKind, lex};
 
 pub(crate) const SEMANTIC_DECLARATION_KINDS: &[&str] =
-    &["system", "entity", "enum", "action", "scenario"];
+    &["system", "entity", "enum", "action", "dispatch", "scenario"];
 
 pub(crate) const COMPATIBILITY_CONTAINER_KINDS: &[&str] =
     &["module", "service", "event", "flow", "lifecycle", "policy"];
@@ -19,6 +19,7 @@ const RESERVED_NAMES: &[&str] = &[
     "flow",
     "lifecycle",
     "scenario",
+    "dispatch",
     "policy",
     "requires",
     "effects",
@@ -99,6 +100,7 @@ impl Parser {
             "enum" => self.enumeration(kind_token.span, name),
             "action" => self.action(kind_token.span, name),
             "scenario" => self.scenario(kind_token.span, name),
+            "dispatch" => self.dispatch(kind_token.span, name),
             _ => self.container(kind_token.span, kind, name),
         }
     }
@@ -306,6 +308,47 @@ impl Parser {
             self.newlines();
         }
         Ok(parameters)
+    }
+
+    /// `dispatch Event(p: Type, ...) { HandlerA, HandlerB }`: handler names
+    /// are separated by commas or newlines.
+    fn dispatch(&mut self, start: Span, name: Name) -> Result<Declaration, Vec<Diagnostic>> {
+        let parameters = if self.at_symbol('(') {
+            self.bump();
+            self.parameters()?
+        } else {
+            Vec::new()
+        };
+        self.expect_block("expected dispatch block")?;
+        let mut handlers = Vec::new();
+        loop {
+            self.newlines();
+            if self.at_eof() {
+                return Err(self.error("MORVA1003", "unclosed dispatch block"));
+            }
+            if self.at_symbol('}') {
+                self.bump();
+                break;
+            }
+            handlers.push(self.reference_name("expected a handler action name")?);
+            if self.at_symbol(',') {
+                self.bump();
+            } else if !self.at_newline() && !self.at_symbol('}') {
+                return Err(self.error(
+                    "MORVA1028",
+                    "expected ',', a newline, or '}' after dispatch handler",
+                ));
+            }
+        }
+        Ok(Declaration::Dispatch(Dispatch {
+            name,
+            parameters,
+            handlers,
+            span: Span {
+                start: start.start,
+                end: self.previous().span.end,
+            },
+        }))
     }
 
     fn scenario(&mut self, start: Span, name: Name) -> Result<Declaration, Vec<Diagnostic>> {

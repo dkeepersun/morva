@@ -84,12 +84,12 @@ Morva does not yet implement module lookup rules. If compatibility containers in
 `simulate` executes the current scenario shape against isolated in-memory state:
 
 ```text
-given* → exactly one run → expect+
+given* → (run expect*)+
 ```
 
-Run arguments bind positionally to distinct entity instances for a single action. `given` initializes direct fields with enum members, Boolean, or Integer values. Execution applies givens, initial entity invariants, requires and action invariants, ordered effects, final action/entity invariants, ensures, then expects. All reads must already be initialized, and Integer compound assignments use checked arithmetic.
+Each run and the expects after it form a step that starts from the previous step's committed state; simulation stops at the first step that is not committed. A run names an action or a `dispatch`, which executes the one handler action whose guards hold. Run arguments bind positionally to distinct entity instances, and an argument name means the same instance in every step. `given` initializes direct fields with enum members, Boolean, or Integer values. Execution applies givens, initial entity invariants, requires and action invariants, ordered effects, final action/entity invariants, ensures, then expects. All reads must already be initialized, and Integer compound assignments use checked arithmetic.
 
-Simulation does not support scalar action parameters, aliases, multiple actions, flows, lifecycles, cross-scenario state, external I/O, or application code. It is a model-level interpreter, not a general runtime.
+Simulation does not support scalar action parameters, aliases, new inputs between runs, flows, lifecycles, cross-scenario state, external I/O, or application code. It is a model-level interpreter, not a general runtime.
 
 ## Implementation hints
 

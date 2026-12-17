@@ -66,6 +66,7 @@ pub enum Declaration {
     Enum(Enum),
     Action(Action),
     Scenario(Scenario),
+    Dispatch(Dispatch),
     Container(Container),
 }
 
@@ -77,6 +78,7 @@ impl Declaration {
             Self::Enum(_) => "enum",
             Self::Action(_) => "action",
             Self::Scenario(_) => "scenario",
+            Self::Dispatch(_) => "dispatch",
             Self::Container(item) => &item.kind,
         }
     }
@@ -88,6 +90,7 @@ impl Declaration {
             Self::Enum(item) => &item.name,
             Self::Action(item) => &item.name,
             Self::Scenario(item) => &item.name,
+            Self::Dispatch(item) => &item.name,
             Self::Container(item) => &item.name,
         }
     }
@@ -99,6 +102,7 @@ impl Declaration {
             Self::Enum(item) => item.span,
             Self::Action(item) => item.span,
             Self::Scenario(item) => item.span,
+            Self::Dispatch(item) => item.span,
             Self::Container(item) => item.span,
         }
     }
@@ -107,7 +111,11 @@ impl Declaration {
         match self {
             Self::System(item) => &item.declarations,
             Self::Container(item) => &item.declarations,
-            Self::Entity(_) | Self::Enum(_) | Self::Action(_) | Self::Scenario(_) => &[],
+            Self::Entity(_)
+            | Self::Enum(_)
+            | Self::Action(_)
+            | Self::Scenario(_)
+            | Self::Dispatch(_) => &[],
         }
     }
 }
@@ -120,6 +128,7 @@ impl RebaseSpans for Declaration {
             Self::Enum(item) => item.rebase_spans(base),
             Self::Action(item) => item.rebase_spans(base),
             Self::Scenario(item) => item.rebase_spans(base),
+            Self::Dispatch(item) => item.rebase_spans(base),
             Self::Container(item) => item.rebase_spans(base),
         }
     }
@@ -299,6 +308,34 @@ impl RebaseSpans for Parameter {
         self.name.rebase_spans(base)?;
         self.type_name.rebase_spans(base)?;
         self.span.rebase_spans(base)
+    }
+}
+
+/// A named event that runs exactly one of its handler actions.
+///
+/// `run Event(x)` evaluates every handler's `requires` and action
+/// `invariant` clauses against the committed state; exactly one handler must
+/// be enabled. None or several enabled handlers reject the step. Handlers
+/// take the same parameter types as the dispatch, in the same order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dispatch {
+    pub name: Name,
+    pub parameters: Vec<Parameter>,
+    pub handlers: Vec<Name>,
+    pub span: Span,
+}
+
+impl RebaseSpans for Dispatch {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.name.rebase_spans(base)?;
+        self.span.rebase_spans(base)?;
+        for parameter in &mut self.parameters {
+            parameter.rebase_spans(base)?;
+        }
+        for handler in &mut self.handlers {
+            handler.rebase_spans(base)?;
+        }
+        Some(())
     }
 }
 

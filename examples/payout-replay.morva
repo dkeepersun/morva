@@ -1,0 +1,92 @@
+/* Payout with an unknown channel result, replayed as an event sequence.
+   Each event is a dispatch: exactly one handler is enabled in every state,
+   so `run Timeout(b)` needs no outside code to pick the transition.
+   The entity invariant checks that money is conserved after every step. */
+system Payout {
+  enum Status {
+    Held
+    Unknown
+    Paid
+    Released
+    ReviewPaid
+    ReviewReleased
+  }
+
+  entity Attempt {
+    status: Status
+    amount: Money<PHP>
+    held: Money<PHP>
+    paid: Money<PHP>
+    released: Money<PHP>
+    invariant held + paid + released == amount
+  }
+
+  action TimeoutWhileHeld(b: Attempt) {
+    requires b.status == Held
+    effects b.status = Unknown
+  }
+
+  action TimeoutIgnored(b: Attempt) {
+    requires b.status != Held
+  }
+
+  action SucceedPending(b: Attempt) {
+    requires b.status == Held || b.status == Unknown
+    effects {
+      b.status = Paid
+      b.paid += b.held
+      b.held = 0
+    }
+  }
+
+  action SucceedAfterRelease(b: Attempt) {
+    requires b.status == Released
+    effects b.status = ReviewReleased
+  }
+
+  action SucceedIgnored(b: Attempt) {
+    requires b.status == Paid || b.status == ReviewPaid || b.status == ReviewReleased
+  }
+
+  action FailPending(b: Attempt) {
+    requires b.status == Held || b.status == Unknown
+    effects {
+      b.status = Released
+      b.released += b.held
+      b.held = 0
+    }
+  }
+
+  action FailAfterPayment(b: Attempt) {
+    requires b.status == Paid
+    effects b.status = ReviewPaid
+  }
+
+  action FailIgnored(b: Attempt) {
+    requires b.status == Released || b.status == ReviewPaid || b.status == ReviewReleased
+  }
+
+  dispatch Timeout(b: Attempt) { TimeoutWhileHeld, TimeoutIgnored }
+  dispatch Success(b: Attempt) { SucceedPending, SucceedAfterRelease, SucceedIgnored }
+  dispatch Failure(b: Attempt) { FailPending, FailAfterPayment, FailIgnored }
+
+  // A timeout never releases money; the first final signal settles it and a
+  // contradicting later signal only raises a review.
+  scenario TimeoutThenSuccessThenFailure {
+    given b.status = Held
+    given b.amount = 33
+    given b.held = 33
+    given b.paid = 0
+    given b.released = 0
+    run Timeout(b)
+    expect b.status == Unknown
+    expect b.held == 33
+    run Success(b)
+    expect b.paid == 33
+    expect b.held == 0
+    run Failure(b)
+    expect b.status == ReviewPaid
+    expect b.paid == 33
+    expect b.released == 0
+  }
+}

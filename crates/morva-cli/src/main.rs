@@ -1023,6 +1023,24 @@ fn print_declaration(declaration: &Declaration, depth: usize) {
         Declaration::Enum(enumeration) => print_enum(enumeration, depth),
         Declaration::Action(action) => print_action(action, depth),
         Declaration::Scenario(scenario) => print_scenario(scenario, depth),
+        Declaration::Dispatch(dispatch) => {
+            println!(
+                "{indent}dispatch {}({})",
+                dispatch.name.text,
+                dispatch
+                    .parameters
+                    .iter()
+                    .map(|parameter| format!(
+                        "{}: {}",
+                        parameter.name.text, parameter.type_name.text
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for handler in &dispatch.handlers {
+                println!("{indent}  handler {}", handler.text);
+            }
+        }
         _ => {
             println!("{indent}{} {}", declaration.kind(), declaration.name().text);
             for child in declaration.declarations() {
@@ -1328,7 +1346,11 @@ fn collect_semantic_items<'a>(
 fn print_simulation(report: &SimulationReport) {
     println!("scenario: {}", report.scenario);
     println!("action: {}", report.action);
-    println!("phases:");
+    if report.steps.len() > 1 {
+        println!("phases (givens, then the last attempted step):");
+    } else {
+        println!("phases:");
+    }
     for phase in &report.phases {
         println!(
             "  {}: {}",
@@ -1344,13 +1366,34 @@ fn print_simulation(report: &SimulationReport) {
     } else {
         ""
     };
-    println!("changes{suffix}:");
-    for change in &report.changes {
+    let multi_step = report.steps.len() > 1;
+    let print_change = |indent: &str, change: &morva_core::StateChange| {
         let before = change
             .before
             .as_ref()
             .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
-        println!("  {}: {before} -> {}", change.path, change.after);
+        println!("{indent}{}: {before} -> {}", change.path, change.after);
+    };
+    if multi_step {
+        // Each step carries its own changes; only a failed step's are
+        // attempted rather than committed.
+        println!("steps:");
+        for step in &report.steps {
+            let action = match &step.action {
+                Some(action) if action != &step.run => format!("{} -> {action}", step.run),
+                Some(action) => action.clone(),
+                None => format!("{} -> <none>", step.run),
+            };
+            println!("  {}. {action}: {}", step.index, step.outcome.as_str());
+            for change in &step.changes {
+                print_change("     ", change);
+            }
+        }
+    } else {
+        println!("changes{suffix}:");
+        for change in &report.changes {
+            print_change("  ", change);
+        }
     }
     println!("state{suffix}:");
     for (path, value) in &report.state {
@@ -1359,13 +1402,20 @@ fn print_simulation(report: &SimulationReport) {
     if trace_only {
         match report.committed_state() {
             Some(committed) => {
-                println!("committed state (rolled back to pre-state):");
+                if multi_step {
+                    println!("committed state (rolled back to the failed step's pre-state):");
+                } else {
+                    println!("committed state (rolled back to pre-state):");
+                }
                 for (path, value) in committed {
                     println!("  {path}: {value}");
                 }
             }
             None => println!("committed state: <none>"),
         }
+    }
+    if multi_step && let Some(step) = report.failed_step() {
+        println!("failed step: {step}");
     }
     println!("outcome: {}", report.outcome.as_str());
     println!(
