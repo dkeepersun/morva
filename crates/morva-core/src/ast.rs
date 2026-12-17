@@ -267,6 +267,12 @@ impl SoftBehaviorKind {
             Self::ImplementationHint => "implementation_hint",
         }
     }
+
+    /// Soft behaviors that state a business guarantee. Treating them as
+    /// satisfied without execution can approve an unsafe model.
+    pub fn is_critical(self) -> bool {
+        !matches!(self, Self::ImplementationHint)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

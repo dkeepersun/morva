@@ -47,6 +47,15 @@ impl ProjectAnalysisReport {
         !self.errors.is_empty()
     }
 
+    /// Project counterpart of [`crate::AnalysisReport::passes`].
+    pub fn passes(&self, mode: crate::CheckMode) -> bool {
+        !self.has_errors()
+            && !self
+                .notices
+                .iter()
+                .any(|notice| notice.local_notice.blocks(mode))
+    }
+
     pub fn findings(&self) -> Vec<ProjectFinding<'_>> {
         let mut findings = self
             .errors

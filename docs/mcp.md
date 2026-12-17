@@ -24,6 +24,10 @@ source bundle；不存在写盘、patch、commit 或自动批准工具，所有�
 - `tools/list` / `tools/call`：`morva_check`、`morva_parse`、`morva_inspect`、
   `morva_simulate`。输入为 `sources: [{name, text}]`（simulate 另加
   `scenario`）。`name` 只是诊断标识，不解释为路径、URL 或命令。
+  `morva_check` 与 `morva_simulate` 另接受可选布尔参数 `strict`（默认
+  `false`），语义与 CLI `--strict` 相同：未执行的关键声明在 check 中变为
+  `severity: error`、`reason: critical_declaration_not_executed`，在 simulate 中
+  返回 `MORVA4004`。其他工具或非布尔值返回 `-32602`。
 
 ## Source bundle 契约
 

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use crate::Diagnostic;
 use crate::ast::*;
+use crate::{CheckMode, Diagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -118,6 +118,18 @@ struct RuntimeError {
 }
 
 pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationReport, Diagnostic> {
+    simulate_with_mode(document, scenario_name, CheckMode::Compatible)
+}
+
+/// Simulates `scenario_name`. In [`CheckMode::Strict`] a scenario whose action
+/// declares a critical soft behavior is rejected with `MORVA4004` before any
+/// phase runs, because a PASS would claim a guarantee simulation never
+/// exercised.
+pub fn simulate_with_mode(
+    document: &Document,
+    scenario_name: &str,
+    mode: CheckMode,
+) -> Result<SimulationReport, Diagnostic> {
     if let Some(diagnostic) = crate::check(document).into_iter().next() {
         return Err(diagnostic);
     }
@@ -172,6 +184,22 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
         ));
     }
     let action = actions[0];
+    if mode == CheckMode::Strict
+        && let Some(behavior) = action
+            .soft_behaviors
+            .iter()
+            .find(|behavior| behavior.kind.is_critical())
+    {
+        return Err(Diagnostic::new(
+            "MORVA4004",
+            format!(
+                "strict mode: action '{}' declares critical soft behavior '{}' that simulation does not execute",
+                action.name.text,
+                behavior.kind.as_str()
+            ),
+            behavior.span,
+        ));
+    }
     let bindings = build_bindings(action, run, &model).ok_or_else(|| {
         Diagnostic::new(
             "MORVA4003",

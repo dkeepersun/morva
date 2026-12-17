@@ -1236,7 +1236,7 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v1\n"));
+    assert!(stdout.starts_with("capabilities: v2\n"));
     assert!(stdout.contains("\ndeclarations: system, entity, enum, action, scenario\n"));
     assert!(stdout.contains(
         "\nexpression forms: path reference, Integer literal, Boolean literal, binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit)\n"
@@ -1502,7 +1502,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 1"));
+    assert!(stdout.contains("\"version\": 2"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",

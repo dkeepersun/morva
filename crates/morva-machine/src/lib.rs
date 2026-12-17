@@ -7,9 +7,10 @@
 
 use morva_core::json::Json;
 use morva_core::{
-    AnalysisFinding, Assignment, ClauseExpression, Declaration, Diagnostic, Document, Expr,
-    ExprKind, NoticeKind, Path, Project, ProjectDiagnostic, ProjectFinding, ScenarioItem,
-    SimulationPhase, Span, Value, analyze, simulate,
+    AnalysisFinding, Assignment, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
+    Expr, ExprKind, Notice, NoticeKind, Path, Project, ProjectDiagnostic, ProjectFinding,
+    STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value, analyze,
+    simulate_with_mode,
 };
 
 pub const MACHINE_PROTOCOL: &str = "morva.cli";
@@ -202,9 +203,44 @@ pub fn project_parse_diagnostics(
         .collect()
 }
 
+/// A notice rendered as a machine diagnostic. Notices always carry their
+/// support level and criticality; in strict mode a critical notice becomes an
+/// `error` with a stable `reason`, otherwise `reason` is `null`.
+pub fn notice_diagnostic(
+    notice: &Notice,
+    mode: CheckMode,
+    location: Option<(&str, &str, Span)>,
+) -> Json {
+    let blocking = notice.blocks(mode);
+    let Json::Object(mut members) = diagnostic(
+        if blocking { "error" } else { "warning" },
+        notice.code,
+        &notice.message,
+        location,
+    ) else {
+        unreachable!("diagnostics are objects");
+    };
+    members.push(("support", Json::string(notice.support().as_str())));
+    members.push(("criticality", Json::string(notice.criticality().as_str())));
+    members.push((
+        "reason",
+        if blocking {
+            Json::string(STRICT_BLOCKING_REASON)
+        } else {
+            Json::Null
+        },
+    ));
+    Json::Object(members)
+}
+
 /// The Story 4.1 check payload: success flag plus the merged findings in the
 /// core analysis order.
 pub fn check_result(model: &MachineModel<'_>) -> (bool, Vec<Json>) {
+    check_result_with_mode(model, CheckMode::Compatible)
+}
+
+/// [`check_result`] in an explicit [`CheckMode`].
+pub fn check_result_with_mode(model: &MachineModel<'_>, mode: CheckMode) -> (bool, Vec<Json>) {
     match model {
         MachineModel::Single { source, document } => {
             let report = analyze(document);
@@ -218,15 +254,14 @@ pub fn check_result(model: &MachineModel<'_>) -> (bool, Vec<Json>) {
                         &error.message,
                         Some((source.name, source.text, error.span)),
                     ),
-                    AnalysisFinding::Notice(notice) => diagnostic(
-                        "warning",
-                        notice.code,
-                        &notice.message,
+                    AnalysisFinding::Notice(notice) => notice_diagnostic(
+                        notice,
+                        mode,
                         Some((source.name, source.text, notice.span)),
                     ),
                 })
                 .collect();
-            (!report.has_errors(), items)
+            (report.passes(mode), items)
         }
         MachineModel::Project { sources, project } => {
             let report = project.analyze();
@@ -237,16 +272,15 @@ pub fn check_result(model: &MachineModel<'_>) -> (bool, Vec<Json>) {
                     ProjectFinding::Error(item) => project_diagnostic(sources, item),
                     ProjectFinding::Notice(notice) => {
                         let source = &sources[notice.source_id.0];
-                        diagnostic(
-                            "warning",
-                            notice.local_notice.code,
-                            &notice.local_notice.message,
+                        notice_diagnostic(
+                            &notice.local_notice,
+                            mode,
                             Some((source.name, source.text, notice.local_notice.span)),
                         )
                     }
                 })
                 .collect();
-            (!report.has_errors(), items)
+            (report.passes(mode), items)
         }
     }
 }
@@ -795,7 +829,16 @@ pub enum SimulateOutcome {
 
 /// The Story 4.4 simulation payload.
 pub fn simulate_report(model: &MachineModel<'_>, scenario: &str) -> SimulateOutcome {
-    let report = match simulate(model.document(), scenario) {
+    simulate_report_with_mode(model, scenario, CheckMode::Compatible)
+}
+
+/// [`simulate_report`] in an explicit [`CheckMode`].
+pub fn simulate_report_with_mode(
+    model: &MachineModel<'_>,
+    scenario: &str,
+    mode: CheckMode,
+) -> SimulateOutcome {
+    let report = match simulate_with_mode(model.document(), scenario, mode) {
         Ok(report) => report,
         Err(item) => {
             return SimulateOutcome::Selection(diagnostic(
@@ -949,6 +992,31 @@ pub fn capabilities() -> Json {
             strings(&inventory.compatibility_containers),
         ),
         ("soft_behaviors", strings(&inventory.soft_behaviors)),
+        (
+            "support_levels",
+            Json::Array(
+                SupportLevel::ALL
+                    .iter()
+                    .map(|level| Json::string(level.as_str()))
+                    .collect(),
+            ),
+        ),
+        (
+            "construct_support",
+            Json::Array(
+                inventory
+                    .construct_support
+                    .iter()
+                    .map(|item| {
+                        Json::Object(vec![
+                            ("construct", Json::string(item.construct)),
+                            ("level", Json::string(item.level.as_str())),
+                            ("criticality", Json::string(item.criticality.as_str())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         ("unsupported", strings(&inventory.unsupported)),
     ])
 }
