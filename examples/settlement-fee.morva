@@ -1,0 +1,38 @@
+// FIN-SHARE-01: tiered fee (300bp up to the threshold, 200bp above), rounded
+// half up once after summing, then two floored shares; the residual goes to
+// the platform. All amounts are PHP minor units.
+system Settlement {
+  entity Order {
+    amount: Money<PHP>
+    threshold: Money<PHP>
+    low_bp: Integer
+    high_bp: Integer
+    first_bp: Integer
+    second_bp: Integer
+    fee: Money<PHP>
+    first: Money<PHP>
+    second: Money<PHP>
+    platform: Money<PHP>
+  }
+  action Settle(o: Order) {
+    requires o.amount >= 0
+    effects o.fee = div_half_up(min(o.amount, o.threshold) * o.low_bp + max(o.amount - o.threshold, 0) * o.high_bp, 10000)
+    effects o.first = div_floor(o.fee * o.first_bp, 10000)
+    effects o.second = div_floor(o.fee * o.second_bp, 10000)
+    effects o.platform = o.fee - o.first - o.second
+    ensures o.platform >= 0
+  }
+  scenario TierFee15000 {
+    given o.amount = 15000
+    given o.threshold = 10000
+    given o.low_bp = 300
+    given o.high_bp = 200
+    given o.first_bp = 2000
+    given o.second_bp = 3000
+    run Settle(o)
+    expect o.fee == 400
+    expect o.first == 80
+    expect o.second == 120
+    expect o.platform == 200
+  }
+}

@@ -5,10 +5,10 @@ The executable is `morva`. Commands should be scriptable, deterministic, and qui
 ## Implemented
 
 ```text
-morva check <file-or-directory>  Parse and run current semantic checks
+morva check [--strict] <file-or-directory>  Parse and run current semantic checks
 morva parse <file-or-directory>  Print declarations, enum members, fields, parameters, and clauses
 morva inspect <file-or-directory>  Print a stable text summary of the semantic model
-morva simulate <file-or-directory> <scenario>  Run one checked scenario in memory
+morva simulate [--strict] <file-or-directory> <scenario>  Run one checked scenario in memory
 morva capabilities  Print the authoritative capability inventory
 morva help          Show concise usage
 ```
@@ -31,6 +31,28 @@ models; it does not reproduce ignored compatibility-only text.
 path/excerpt renderer, remain on stderr, and do not change success exit `0`; only
 errors suppress the `ok:` line and exit `1`. `parse`, `inspect`, and `simulate` do
 not render these warnings.
+
+### Strict mode
+
+`--strict` (accepted anywhere after the command, for `check` and `simulate` only;
+any other command exits `2`) classifies every notice by support level and
+criticality. Support levels are `parsed` (accepted by the parser only),
+`checked` (validated by `check`) and `executable` (evaluated by `simulate`).
+The soft behaviors `atomic`, `idempotent`, `timeout`, and `retry` state business
+guarantees that Morva only parses, so they are `critical`; `implementation_hint`
+and compatibility containers (whose contents are still checked) are `advisory`.
+
+- `check --strict` renders a critical notice as `error[MORVA5002]` with its source
+  location and a `= strict: critical declaration is parsed only
+  (critical_declaration_not_executed)` line, suppresses `ok:`, and exits `1`.
+  Advisory notices stay warnings and do not change the exit code.
+- `simulate --strict` rejects a scenario whose action declares a critical soft
+  behavior with `error[MORVA4004]` at that declaration before any phase runs, so
+  no `result: PASS` can be reported for an unexecuted guarantee.
+- Without `--strict` both commands keep the compatible behavior above.
+
+`capabilities` lists the same classification under `construct support:`, one
+line per construct with its level and criticality.
 
 `inspect` appends an `unmodeled:` summary derived from the same core analysis
 notices whenever the model contains compatibility containers or action soft
@@ -62,6 +84,14 @@ Exit codes are `0` for success, `1` for invalid input, and `2` for command or fi
 Invalid input diagnostics include a stable code, line and column, and a source marker. LF, CRLF, and CR each advance one logical line, including in mixed files; newline terminators are omitted from excerpts. Each displayed source excerpt and marker is limited to 160 rendered characters, keeps the error start visible, and uses `...` for cropped context. Tabs expand to four spaces while the reported logical column still counts each tab as one character; control and non-ASCII bytes are escaped without splitting an escape fragment. This is not a total stderr limit: diagnostic messages and safely escaped UTF-8 paths are not truncated. Every CLI result safely escapes control characters in displayed paths.
 
 ## Machine output
+
+Notice diagnostics in `check --format json` always carry `support`,
+`criticality`, and `reason`. `reason` is `null` unless strict mode blocks the
+notice, in which case `severity` is `error`, `reason` is
+`critical_declaration_not_executed`, and `success` is `false`. The
+`capabilities` payload adds `support_levels` and `construct_support`
+(`construct`, `level`, `criticality`); the inventory version is `2`.
+
 
 All five commands accept `--format json`. Machine output writes exactly one
 versioned JSON envelope to stdout and nothing to stderr:
@@ -111,7 +141,9 @@ all seven phases in fixed order (each `passed`, `failed`, or `not_run`),
 deterministic state changes and final state with explicitly typed values
 (`boolean`, `integer` as a decimal string, `enum` with type and member), and a
 `failure` object carrying the phase, runtime message, and the responsible real
-source location. Scenario-selection errors reuse the machine diagnostic shape
+source location. It also carries `outcome`, `action_committed`, `initial_state`,
+and `committed_state` (the accepted post-state, the pre-state after a rejection,
+or `null` for an invalid scenario); `state` remains the attempted state. Scenario-selection errors reuse the machine diagnostic shape
 with exit `1`; no PASS/FAIL text or human phase table mixes into machine
 output.
 
@@ -125,4 +157,13 @@ morva map <file>
 
 Machine-readable diagnostics and configuration should be introduced only when editor or automation integration begins.
 
-`simulate` prints its selected action, fixed execution phases, state changes, final in-memory state, and PASS/FAIL result. A successful simulation exits `0`; a model or runtime failure exits `1`. It never executes implementation hints or accesses external state.
+`simulate` prints its selected action, fixed execution phases, state changes, final in-memory state, an `outcome:` line, and PASS/FAIL result. A successful simulation exits `0`; a model or runtime failure exits `1`. It never executes implementation hints or accesses external state.
+
+The outcome is `committed`, `expectation_failed` (the action committed but a
+scenario `expect` missed), `rejected` (a requires, effect overflow, invariant, or
+ensures failure; the whole transition is rolled back), or `invalid_scenario`
+(the givens could not establish a pre-state). For `rejected` and
+`invalid_scenario` the `changes` and `state` headers read `(attempted, not
+committed)` and a `committed state (rolled back to pre-state):` block (or
+`committed state: <none>`) follows, so a failed trace is never presented as an
+accepted post-state.

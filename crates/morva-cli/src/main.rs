@@ -6,9 +6,10 @@ use std::process::ExitCode;
 
 use morva_core::json::Json;
 use morva_core::{
-    Action, AnalysisFinding, ClauseExpression, Declaration, Diagnostic, Document, Entity, Enum,
-    Expr, ExprKind, Notice, NoticeKind, Project, ProjectDiagnostic, ProjectFinding, Scenario,
-    ScenarioItem, SimulationReport, Span, analyze, check, parse, simulate,
+    Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
+    Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project,
+    ProjectDiagnostic, ProjectFinding, Scenario, ScenarioItem, SimulationReport, Span, analyze,
+    check, parse, simulate_with_mode,
 };
 use morva_machine::{MachineModel, NamedSource};
 
@@ -31,6 +32,21 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let mode = extract_mode(&mut args);
+    if mode == CheckMode::Strict
+        && !matches!(args.first().map(String::as_str), Some("check" | "simulate"))
+    {
+        if format == OutputFormat::Json {
+            let command = args.first().map(String::as_str).unwrap_or("");
+            return machine_error(
+                command,
+                "usage",
+                "--strict only applies to check and simulate",
+            );
+        }
+        help();
+        return ExitCode::from(2);
+    }
     match (args.as_slice(), format) {
         ([command], OutputFormat::Human)
             if command == "help" || command == "--help" || command == "-h" =>
@@ -42,20 +58,19 @@ fn main() -> ExitCode {
             print_capabilities();
             ExitCode::SUCCESS
         }
-        ([command, path], OutputFormat::Human)
-            if command == "check" || command == "parse" || command == "inspect" =>
-        {
+        ([command, path], OutputFormat::Human) if command == "check" => run_check(path, mode),
+        ([command, path], OutputFormat::Human) if command == "parse" || command == "inspect" => {
             run(command, path)
         }
         ([command, path, scenario], OutputFormat::Human) if command == "simulate" => {
-            run_simulation(path, scenario)
+            run_simulation(path, scenario, mode)
         }
-        ([command, path], OutputFormat::Json) if command == "check" => run_check_json(path),
+        ([command, path], OutputFormat::Json) if command == "check" => run_check_json(path, mode),
         ([command, path], OutputFormat::Json) if command == "parse" => run_parse_json(path),
         ([command, path], OutputFormat::Json) if command == "inspect" => run_inspect_json(path),
         ([command], OutputFormat::Json) if command == "capabilities" => run_capabilities_json(),
         ([command, path, scenario], OutputFormat::Json) if command == "simulate" => {
-            run_simulation_json(path, scenario)
+            run_simulation_json(path, scenario, mode)
         }
         (rest, OutputFormat::Json) => {
             let command = rest.first().map(String::as_str).unwrap_or("");
@@ -82,6 +97,18 @@ fn extract_format(args: &mut Vec<String>) -> Result<OutputFormat, ()> {
         return Err(());
     }
     Ok(OutputFormat::Json)
+}
+
+/// Removes every `--strict` flag. Strict mode turns critical declarations that
+/// Morva only parses into failures for `check` and `simulate`.
+fn extract_mode(args: &mut Vec<String>) -> CheckMode {
+    let before = args.len();
+    args.retain(|argument| argument != "--strict");
+    if args.len() == before {
+        CheckMode::Compatible
+    } else {
+        CheckMode::Strict
+    }
 }
 
 fn emit_machine(envelope: &Json) {
@@ -177,13 +204,14 @@ fn machine_model<'a>(model: &'a LoadedModel, names: &'a [String]) -> MachineMode
     }
 }
 
-fn run_check_json(path: &str) -> ExitCode {
+fn run_check_json(path: &str, mode: CheckMode) -> ExitCode {
     let model = match load_model(path) {
         Ok(model) => model,
         Err(failure) => return load_failure_machine("check", failure),
     };
     let names = model_names(&model);
-    let (success, items) = morva_machine::check_result(&machine_model(&model, &names));
+    let (success, items) =
+        morva_machine::check_result_with_mode(&machine_model(&model, &names), mode);
     machine_diagnostics_exit("check", success, items)
 }
 
@@ -225,13 +253,13 @@ fn run_capabilities_json() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_simulation_json(path: &str, scenario: &str) -> ExitCode {
+fn run_simulation_json(path: &str, scenario: &str, mode: CheckMode) -> ExitCode {
     let model = match load_checked_model(path) {
         Ok(model) => model,
         Err(failure) => return load_failure_machine("simulate", failure),
     };
     let names = model_names(&model);
-    match morva_machine::simulate_report(&machine_model(&model, &names), scenario) {
+    match morva_machine::simulate_report_with_mode(&machine_model(&model, &names), scenario, mode) {
         morva_machine::SimulateOutcome::Selection(item) => {
             machine_diagnostics_exit("simulate", false, vec![item])
         }
@@ -250,12 +278,12 @@ fn run_simulation_json(path: &str, scenario: &str) -> ExitCode {
     }
 }
 
-fn run_simulation(path: &str, scenario: &str) -> ExitCode {
+fn run_simulation(path: &str, scenario: &str, mode: CheckMode) -> ExitCode {
     let model = match load_checked_model(path) {
         Ok(model) => model,
         Err(failure) => return failure.exit_human(),
     };
-    let report = match simulate(model.document(), scenario) {
+    let report = match simulate_with_mode(model.document(), scenario, mode) {
         Ok(report) => report,
         Err(diagnostic) => {
             model.render_virtual_diagnostics(&[diagnostic]);
@@ -272,9 +300,6 @@ fn run_simulation(path: &str, scenario: &str) -> ExitCode {
 }
 
 fn run(command: &str, path: &str) -> ExitCode {
-    if command == "check" {
-        return run_check(path);
-    }
     let model = match load_checked_model(path) {
         Ok(model) => model,
         Err(failure) => return failure.exit_human(),
@@ -288,24 +313,29 @@ fn run(command: &str, path: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_check(path: &str) -> ExitCode {
+fn run_check(path: &str, mode: CheckMode) -> ExitCode {
     let model = match load_model(path) {
         Ok(model) => model,
         Err(failure) => return failure.exit_human(),
     };
-    let has_errors = match &model {
+    let passes = match &model {
         LoadedModel::Single { source, document } => {
             let report = analyze(document);
-            render_analysis(&source.path.to_string_lossy(), &source.source, &report);
-            report.has_errors()
+            render_analysis(
+                &source.path.to_string_lossy(),
+                &source.source,
+                &report,
+                mode,
+            );
+            report.passes(mode)
         }
         LoadedModel::Project { sources, project } => {
             let report = project.analyze();
-            render_project_analysis(sources, &report);
-            report.has_errors()
+            render_project_analysis(sources, &report, mode);
+            report.passes(mode)
         }
     };
-    if has_errors {
+    if !passes {
         ExitCode::FAILURE
     } else {
         println!("ok: {}", safe_path(path));
@@ -725,23 +755,46 @@ fn render_source_finding(path: &str, source: &str, header: &str, span: Span) {
     );
 }
 
-fn render_analysis(path: &str, source: &str, report: &morva_core::AnalysisReport) {
+fn render_notice(path: &str, source: &str, notice: &Notice, mode: CheckMode) {
+    if notice.blocks(mode) {
+        render_source_finding(
+            path,
+            source,
+            &format!("error[{}]: {}", notice.code, notice.message),
+            notice.span,
+        );
+        eprintln!(
+            "   = strict: {} declaration is {} only ({})",
+            notice.criticality().as_str(),
+            notice.support().as_str(),
+            morva_core::STRICT_BLOCKING_REASON
+        );
+    } else {
+        render_source_finding(
+            path,
+            source,
+            &format!("warning[{}]: {}", notice.code, notice.message),
+            notice.span,
+        );
+    }
+}
+
+fn render_analysis(path: &str, source: &str, report: &morva_core::AnalysisReport, mode: CheckMode) {
     for finding in report.findings() {
         match finding {
             AnalysisFinding::Error(error) => {
                 render_source_finding(path, source, &error.to_string(), error.span);
             }
-            AnalysisFinding::Notice(notice) => render_source_finding(
-                path,
-                source,
-                &format!("warning[{}]: {}", notice.code, notice.message),
-                notice.span,
-            ),
+            AnalysisFinding::Notice(notice) => render_notice(path, source, notice, mode),
         }
     }
 }
 
-fn render_project_analysis(sources: &[CliSource], report: &morva_core::ProjectAnalysisReport) {
+fn render_project_analysis(
+    sources: &[CliSource],
+    report: &morva_core::ProjectAnalysisReport,
+    mode: CheckMode,
+) {
     for finding in report.findings() {
         match finding {
             ProjectFinding::Error(ProjectDiagnostic::Project { diagnostic }) => {
@@ -761,14 +814,11 @@ fn render_project_analysis(sources: &[CliSource], report: &morva_core::ProjectAn
             }
             ProjectFinding::Notice(notice) => {
                 let source = &sources[notice.source_id.0];
-                render_source_finding(
+                render_notice(
                     &source.path.to_string_lossy(),
                     &source.source,
-                    &format!(
-                        "warning[{}]: {}",
-                        notice.local_notice.code, notice.local_notice.message
-                    ),
-                    notice.local_notice.span,
+                    &notice.local_notice,
+                    mode,
                 );
             }
         }
@@ -1090,6 +1140,56 @@ fn format_expr(expression: &Expr) -> String {
         ExprKind::Or { left, right } => {
             format!("{} || {}", format_expr(left), format_expr(right))
         }
+        ExprKind::Decimal(literal) => literal.to_string(),
+        ExprKind::Negate(operand) => {
+            if matches!(operand.kind, ExprKind::Arithmetic { .. }) {
+                format!("-({})", format_expr(operand))
+            } else {
+                format!("-{}", format_expr(operand))
+            }
+        }
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let additive = |expression: &Expr| {
+                matches!(
+                    expression.kind,
+                    ExprKind::Arithmetic {
+                        operator: ArithmeticOperator::Add | ArithmeticOperator::Subtract,
+                        ..
+                    }
+                )
+            };
+            let wrap = |expression: &Expr, needed: bool| {
+                if needed {
+                    format!("({})", format_expr(expression))
+                } else {
+                    format_expr(expression)
+                }
+            };
+            let multiply = *operator == ArithmeticOperator::Multiply;
+            let left_text = wrap(left, multiply && additive(left));
+            let right_text = wrap(
+                right,
+                (multiply || *operator == ArithmeticOperator::Subtract) && additive(right)
+                    || multiply && matches!(right.kind, ExprKind::Arithmetic { .. }),
+            );
+            format!("{left_text} {} {right_text}", operator.as_str())
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => format!(
+            "{}({})",
+            function.text,
+            arguments
+                .iter()
+                .map(format_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -1236,7 +1336,15 @@ fn print_simulation(report: &SimulationReport) {
             if phase.passed { "PASS" } else { "FAIL" }
         );
     }
-    println!("changes:");
+    // A rejected or invalid run only has an attempted trace; label it so no
+    // reader mistakes it for an accepted post-state.
+    let trace_only = !report.action_committed();
+    let suffix = if trace_only {
+        " (attempted, not committed)"
+    } else {
+        ""
+    };
+    println!("changes{suffix}:");
     for change in &report.changes {
         let before = change
             .before
@@ -1244,10 +1352,22 @@ fn print_simulation(report: &SimulationReport) {
             .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
         println!("  {}: {before} -> {}", change.path, change.after);
     }
-    println!("state:");
+    println!("state{suffix}:");
     for (path, value) in &report.state {
         println!("  {path}: {value}");
     }
+    if trace_only {
+        match report.committed_state() {
+            Some(committed) => {
+                println!("committed state (rolled back to pre-state):");
+                for (path, value) in committed {
+                    println!("  {path}: {value}");
+                }
+            }
+            None => println!("committed state: <none>"),
+        }
+    }
+    println!("outcome: {}", report.outcome.as_str());
     println!(
         "result: {}",
         if report.succeeded() { "PASS" } else { "FAIL" }
@@ -1263,6 +1383,8 @@ fn print_capabilities() {
     line("expression forms", &inventory.expression_forms);
     line("comparison operators", &inventory.comparison_operators);
     line("assignment operators", &inventory.assignment_operators);
+    line("arithmetic operators", &inventory.arithmetic_operators);
+    line("functions", &inventory.functions);
     line("literals", &inventory.literals);
     line("builtin types", &inventory.builtin_types);
     println!(
@@ -1284,6 +1406,15 @@ fn print_capabilities() {
         "action soft behaviors (parsed, not validated or executed)",
         &inventory.soft_behaviors,
     );
+    println!("construct support:");
+    for item in &inventory.construct_support {
+        println!(
+            "  {}: {}, {}",
+            item.construct,
+            item.level.as_str(),
+            item.criticality.as_str()
+        );
+    }
     println!("unsupported:");
     for item in &inventory.unsupported {
         println!("  {item}");
@@ -1292,6 +1423,6 @@ fn print_capabilities() {
 
 fn help() {
     println!(
-        "Morva semantic model tools\n\nUsage:\n  morva check [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--format json] <file-or-directory> <scenario>\n  morva capabilities [--format json]\n  morva help"
+        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
     );
 }

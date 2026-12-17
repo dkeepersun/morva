@@ -1,14 +1,28 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use crate::Diagnostic;
 use crate::ast::*;
+use crate::numeric;
+use crate::{CheckMode, Diagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
     Boolean(bool),
     Integer(i64),
-    Enum { type_name: String, member: String },
+    /// Exact decimal `mantissa / 10^scale`.
+    Decimal {
+        mantissa: i128,
+        scale: u32,
+    },
+    /// Amount in the minor unit of `currency`.
+    Money {
+        currency: String,
+        minor: i64,
+    },
+    Enum {
+        type_name: String,
+        member: String,
+    },
 }
 
 impl fmt::Display for Value {
@@ -16,6 +30,8 @@ impl fmt::Display for Value {
         match self {
             Self::Boolean(value) => write!(f, "{value}"),
             Self::Integer(value) => write!(f, "{value}"),
+            Self::Decimal { mantissa, scale } => crate::ast::format_scaled(*mantissa, *scale, f),
+            Self::Money { currency, minor } => write!(f, "{minor} {currency}"),
             Self::Enum { member, .. } => f.write_str(member),
         }
     }
@@ -76,19 +92,98 @@ pub struct SimulationFailure {
     pub span: Span,
 }
 
+/// What a simulation run means for the action's state transition.
+///
+/// A run is a trial: effects are applied to a scratch copy of the pre-state
+/// and only an accepted transition is committed. A business failure (a
+/// precondition, effect, invariant, or postcondition that does not hold)
+/// rejects the whole transition atomically, so nothing that runs after it may
+/// read the attempted values. A missed scenario `expect` is a test failure on
+/// an already committed transition, not a business failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationOutcome {
+    /// Every action phase and every expectation passed.
+    Committed,
+    /// The action committed, but a scenario `expect` did not hold.
+    ExpectationFailed,
+    /// The action was rejected; the committed state is the pre-state.
+    Rejected,
+    /// The scenario could not establish its pre-state; nothing is committed.
+    InvalidScenario,
+}
+
+impl SimulationOutcome {
+    pub const ALL: [Self; 4] = [
+        Self::Committed,
+        Self::ExpectationFailed,
+        Self::Rejected,
+        Self::InvalidScenario,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::ExpectationFailed => "expectation_failed",
+            Self::Rejected => "rejected",
+            Self::InvalidScenario => "invalid_scenario",
+        }
+    }
+
+    fn of_failed_phase(phase: SimulationPhase) -> Self {
+        match phase {
+            SimulationPhase::Givens => Self::InvalidScenario,
+            SimulationPhase::InitialInvariants
+            | SimulationPhase::Requires
+            | SimulationPhase::Effects
+            | SimulationPhase::FinalInvariants
+            | SimulationPhase::Ensures => Self::Rejected,
+            SimulationPhase::Expects => Self::ExpectationFailed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulationReport {
     pub scenario: String,
     pub action: String,
     pub phases: Vec<PhaseResult>,
+    /// Effects that were attempted, in order. They are committed only when
+    /// [`Self::committed_state`] reflects them.
     pub changes: Vec<StateChange>,
+    /// Pre-state established by the scenario givens.
+    pub initial: BTreeMap<String, Value>,
+    /// Attempted state: the trial state when the run stopped. On a rejected
+    /// run this is a diagnostic trace, not a state anything may build on.
     pub state: BTreeMap<String, Value>,
+    pub outcome: SimulationOutcome,
     pub failure: Option<SimulationFailure>,
 }
 
 impl SimulationReport {
     pub fn succeeded(&self) -> bool {
         self.failure.is_none()
+    }
+
+    /// True when the action's transition was accepted, even if a scenario
+    /// expectation then failed.
+    pub fn action_committed(&self) -> bool {
+        matches!(
+            self.outcome,
+            SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed
+        )
+    }
+
+    /// The only state a later step may read: the post-state of an accepted
+    /// transition, the unchanged pre-state of a rejected one, or `None` when
+    /// the scenario never established a pre-state.
+    pub fn committed_state(&self) -> Option<&BTreeMap<String, Value>> {
+        match self.outcome {
+            SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed => {
+                Some(&self.state)
+            }
+            SimulationOutcome::Rejected => Some(&self.initial),
+            SimulationOutcome::InvalidScenario => None,
+        }
     }
 }
 
@@ -118,6 +213,18 @@ struct RuntimeError {
 }
 
 pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationReport, Diagnostic> {
+    simulate_with_mode(document, scenario_name, CheckMode::Compatible)
+}
+
+/// Simulates `scenario_name`. In [`CheckMode::Strict`] a scenario whose action
+/// declares a critical soft behavior is rejected with `MORVA4004` before any
+/// phase runs, because a PASS would claim a guarantee simulation never
+/// exercised.
+pub fn simulate_with_mode(
+    document: &Document,
+    scenario_name: &str,
+    mode: CheckMode,
+) -> Result<SimulationReport, Diagnostic> {
     if let Some(diagnostic) = crate::check(document).into_iter().next() {
         return Err(diagnostic);
     }
@@ -172,6 +279,22 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
         ));
     }
     let action = actions[0];
+    if mode == CheckMode::Strict
+        && let Some(behavior) = action
+            .soft_behaviors
+            .iter()
+            .find(|behavior| behavior.kind.is_critical())
+    {
+        return Err(Diagnostic::new(
+            "MORVA4004",
+            format!(
+                "strict mode: action '{}' declares critical soft behavior '{}' that simulation does not execute",
+                action.name.text,
+                behavior.kind.as_str()
+            ),
+            behavior.span,
+        ));
+    }
     let bindings = build_bindings(action, run, &model).ok_or_else(|| {
         Diagnostic::new(
             "MORVA4003",
@@ -199,7 +322,9 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
         action: action.name.text.clone(),
         phases: Vec::new(),
         changes: Vec::new(),
+        initial: BTreeMap::new(),
         state: BTreeMap::new(),
+        outcome: SimulationOutcome::Committed,
         failure: None,
     };
 
@@ -238,6 +363,7 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
                     ));
                 }
             };
+            let value = coerce(value, &field.type_name);
             let path = assignment.target.display();
             if report.state.contains_key(&path) {
                 return Ok(fail(
@@ -251,6 +377,7 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
         }
     }
     pass(&mut report, SimulationPhase::Givens);
+    report.initial = report.state.clone();
 
     for binding in &bindings {
         let context = EvaluationContext {
@@ -309,8 +436,10 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
                 ));
             }
         };
-        if let Err(error) =
-            ensure_value_type(&value, &field.type_name, &model, assignment.value.span)
+        let value = coerce(value, &field.type_name);
+        if assignment.operator == AssignmentOperator::Set
+            && let Err(error) =
+                ensure_value_type(&value, &field.type_name, &model, assignment.value.span)
         {
             return Ok(fail(
                 report,
@@ -323,36 +452,37 @@ pub fn simulate(document: &Document, scenario_name: &str) -> Result<SimulationRe
         let after = match assignment.operator {
             AssignmentOperator::Set => value,
             AssignmentOperator::Add | AssignmentOperator::Subtract => {
-                let Some(Value::Integer(current)) = before.as_ref() else {
+                let Some(current) = before.as_ref().filter(|value| numeric::is_numeric(value))
+                else {
                     return Ok(fail(
                         report,
                         SimulationPhase::Effects,
-                        format!("uninitialized or non-Integer compound target '{path}'"),
+                        format!("uninitialized or non-numeric compound target '{path}'"),
                         assignment.target.span,
                     ));
                 };
-                let Value::Integer(delta) = value else {
-                    return Ok(fail(
-                        report,
-                        SimulationPhase::Effects,
-                        "compound assignment value must be Integer",
-                        assignment.value.span,
-                    ));
-                };
-                let result = match assignment.operator {
-                    AssignmentOperator::Add => current.checked_add(delta),
-                    AssignmentOperator::Subtract => current.checked_sub(delta),
-                    AssignmentOperator::Set => unreachable!(),
-                };
-                let Some(result) = result else {
-                    return Ok(fail(
-                        report,
-                        SimulationPhase::Effects,
-                        "Integer arithmetic overflow",
-                        assignment.span,
-                    ));
-                };
-                Value::Integer(result)
+                let result = numeric::add(
+                    current,
+                    &value,
+                    assignment.operator == AssignmentOperator::Subtract,
+                )
+                .map(|result| coerce(result, &field.type_name))
+                .and_then(|result| {
+                    ensure_value_type(&result, &field.type_name, &model, assignment.span)
+                        .map(|()| result)
+                        .map_err(|error| error.message)
+                });
+                match result {
+                    Ok(result) => result,
+                    Err(message) => {
+                        return Ok(fail(
+                            report,
+                            SimulationPhase::Effects,
+                            message,
+                            assignment.span,
+                        ));
+                    }
+                }
             }
         };
         report.state.insert(path.clone(), after.clone());
@@ -560,8 +690,92 @@ fn evaluate_value(
 ) -> Result<Value, RuntimeError> {
     match &expression.kind {
         ExprKind::Integer(value) => {
+            if let Some(expected) = expected {
+                if expected.text == "Decimal" {
+                    return Ok(Value::Decimal {
+                        mantissa: i128::from(*value),
+                        scale: 0,
+                    });
+                }
+                if let Some(currency) = crate::semantic::money_currency(&expected.text) {
+                    return Ok(Value::Money {
+                        currency: currency.as_str().to_owned(),
+                        minor: *value,
+                    });
+                }
+            }
             ensure_literal_type(expected, &["Int", "Integer"], expression.span)?;
             Ok(Value::Integer(*value))
+        }
+        ExprKind::Decimal(literal) => {
+            ensure_literal_type(expected, &["Decimal"], expression.span)?;
+            Ok(Value::Decimal {
+                mantissa: literal.mantissa,
+                scale: literal.scale,
+            })
+        }
+        ExprKind::Negate(operand) => {
+            let value = evaluate_value(operand, expected, context, state, model)?;
+            numeric::negate(&value).map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
+        }
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let left = evaluate_value(left, None, context, state, model)?;
+            let right = evaluate_value(right, None, context, state, model)?;
+            match operator {
+                ArithmeticOperator::Add => numeric::add(&left, &right, false),
+                ArithmeticOperator::Subtract => numeric::add(&left, &right, true),
+                ArithmeticOperator::Multiply => numeric::multiply(&left, &right),
+            }
+            .map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => {
+            let Some(builtin) = BuiltinFunction::from_name(&function.text) else {
+                return Err(RuntimeError {
+                    message: format!("unknown function '{}'", function.text),
+                    span: function.span,
+                });
+            };
+            let values = arguments
+                .iter()
+                .map(|argument| evaluate_value(argument, None, context, state, model))
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.len() != builtin.arity() {
+                return Err(RuntimeError {
+                    message: format!(
+                        "function '{}' expects {} arguments",
+                        builtin.as_str(),
+                        builtin.arity()
+                    ),
+                    span: expression.span,
+                });
+            }
+            match builtin {
+                BuiltinFunction::Divide(mode) => {
+                    numeric::divide_values(&values[0], &values[1], mode)
+                }
+                BuiltinFunction::Prorate(mode) => {
+                    numeric::prorate_values(&values[0], &values[1], &values[2], mode)
+                }
+                BuiltinFunction::Min => numeric::minimum_or_maximum(&values[0], &values[1], false),
+                BuiltinFunction::Max => numeric::minimum_or_maximum(&values[0], &values[1], true),
+            }
+            .map_err(|message| RuntimeError {
+                message,
+                span: expression.span,
+            })
         }
         ExprKind::Boolean(value) => {
             ensure_literal_type(expected, &["Bool", "Boolean"], expression.span)?;
@@ -630,6 +844,18 @@ fn evaluate_binary(
             evaluate_value(right, None, context, state, model)?,
         )
     };
+    if numeric::is_numeric(&left) && numeric::is_numeric(&right) {
+        let ordering =
+            numeric::compare(&left, &right).map_err(|message| RuntimeError { message, span })?;
+        return Ok(Value::Boolean(match operator {
+            BinaryOperator::Equal => ordering.is_eq(),
+            BinaryOperator::NotEqual => ordering.is_ne(),
+            BinaryOperator::Greater => ordering.is_gt(),
+            BinaryOperator::GreaterEqual => ordering.is_ge(),
+            BinaryOperator::Less => ordering.is_lt(),
+            BinaryOperator::LessEqual => ordering.is_le(),
+        }));
+    }
     let result = match operator {
         BinaryOperator::Equal | BinaryOperator::NotEqual => {
             if !same_value_type(&left, &right) {
@@ -765,6 +991,9 @@ fn ensure_value_type(
     let matches = match value {
         Value::Boolean(_) => matches!(expected.text.as_str(), "Bool" | "Boolean"),
         Value::Integer(_) => matches!(expected.text.as_str(), "Int" | "Integer"),
+        Value::Decimal { .. } => expected.text == "Decimal",
+        Value::Money { currency, .. } => crate::semantic::money_currency(&expected.text)
+            .is_some_and(|expected| expected.as_str() == currency),
         Value::Enum { type_name, .. } => {
             type_name == &expected.text && model.enums.contains_key(expected.text.as_str())
         }
@@ -776,6 +1005,28 @@ fn ensure_value_type(
             message: format!("value is not compatible with type '{}'", expected.text),
             span,
         })
+    }
+}
+
+/// Gives an Integer the field's Decimal or Money type. The checker only lets
+/// Integer constants reach such fields, so this never reinterprets a computed
+/// Integer as an amount.
+fn coerce(value: Value, type_name: &Name) -> Value {
+    let Value::Integer(integer) = value else {
+        return value;
+    };
+    if type_name.text == "Decimal" {
+        return Value::Decimal {
+            mantissa: i128::from(integer),
+            scale: 0,
+        };
+    }
+    match crate::semantic::money_currency(&type_name.text) {
+        Some(currency) => Value::Money {
+            currency: currency.as_str().to_owned(),
+            minor: integer,
+        },
+        None => value,
     }
 }
 
@@ -848,6 +1099,7 @@ fn fail(
         phase,
         passed: false,
     });
+    report.outcome = SimulationOutcome::of_failed_phase(phase);
     report.failure = Some(SimulationFailure {
         phase,
         message: message.into(),

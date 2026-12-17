@@ -72,7 +72,9 @@ entity Order {
 }
 ```
 
-当前内建类型名：`Bool`/`Boolean`、`Decimal`、`ID`/`Id`、`Int`/`Integer`、`String`。静态检查把 `Bool`/`Boolean`、`Int`/`Integer` 和 `ID`/`Id` 分别视为同一 canonical 类型；模拟值仍只支持 Boolean 和 Integer 两组。
+当前内建类型名：`Bool`/`Boolean`、`Decimal`、`ID`/`Id`、`Int`/`Integer`、`String`，以及带币种的金额 `Money<CUR>`（`CUR` 必须是三个大写 ASCII 字母，例如 `Money<PHP>`，否则报 `MORVA2025`）。静态检查把 `Bool`/`Boolean`、`Int`/`Integer` 和 `ID`/`Id` 分别视为同一 canonical 类型；模拟值支持 Boolean、Integer、Decimal、Money 与 enum。
+
+`Money<CUR>` 的值是该币种最小单位的 64 位整数（例如 PHP 分），精度就是最小单位；更粗的精度用显式舍入除法表达。`Decimal` 是精确十进制（尾数 + 小数位），不是浮点。
 
 ### Action
 
@@ -100,7 +102,7 @@ effects {
 }
 ```
 
-赋值操作符为 `=`、`+=`、`-=`。effect 目标必须从 action 参数开始并指向字段。`=` 要求目标与值属于同一 canonical 标量或同一 enum；`+=/-=` 的目标和值都必须是 Integer。
+赋值操作符为 `=`、`+=`、`-=`。effect 目标必须从 action 参数开始并指向字段。`=` 要求目标与值属于同一 canonical 标量、同一币种 Money 或同一 enum；`+=/-=` 的目标和值必须是同一数值类型（Integer、Decimal 或同币种 Money，Integer 常量可代表后两者）。
 
 ### Scenario
 
@@ -113,16 +115,36 @@ scenario NormalConfirmation {
 }
 ```
 
-结构必须严格为 `given* → 恰好一个 run → expect+`。given 只支持 `=`；run 实参按位置绑定 action 的 entity 参数且必须互异。scenario 值仅支持 enum member、Boolean、Integer。
+结构必须严格为 `given* → 恰好一个 run → expect+`。given 只支持 `=`；run 实参按位置绑定 action 的 entity 参数且必须互异。scenario 值支持 enum member、Boolean、Integer 常量、Decimal 字面量和 Money 常量（最小单位）。
 
 ## 4. 表达式
+
+### 数值与金额（DKS-1189）
+
+```morva
+effects o.fee = div_half_up(min(o.amount, o.threshold) * o.low_bp + max(o.amount - o.threshold, 0) * o.high_bp, 10000)
+effects o.first = div_floor(o.fee * o.first_bp, 10000)
+effects o.platform = o.fee - o.first - o.second
+effects r.fee_refund = prorate_half_up(r.original_fee, r.prior_parts + r.part, r.gross) - r.fee_refunded
+```
+
+- 运算符 `+`、`-`、`*` 与一元 `-`，优先级 `*` 高于 `+ -`，左结合；可用括号分组。所有运算按 64 位整数或精确十进制检查溢出，溢出是业务失败（动作被拒绝）。
+- 没有 `/` 运算符（`MORVA1027`）。除法只能用显式舍入函数：`div_floor`、`div_ceil`、`div_trunc`、`div_half_up`（四舍五入，平局远离零）、`div_half_even`（银行家舍入）。`prorate_<mode>(amount, part, whole)` 精确计算 `amount * part / whole` 后只舍入一次，适合按原单快照的比例退费。舍入发生在函数调用处，所以舍入时点在模型里可见。
+- 类型规则：同类型相加减；`Money * Integer` 得 Money（例如乘基点费率）；`Money * Money`、`Money * Decimal` 被拒绝；`div_*(Money, Integer)` 得 Money，`div_*(Money, Money)` 同币种得 Integer 比值，Decimal 参与的除法得 Integer（这是 Decimal 到 Integer 的唯一显式转换）；`min`/`max` 两侧同类型。
+- 不同币种之间的加减、比较、赋值、`min/max`、除法一律报 `MORVA2026`，没有隐式换汇。Integer 路径、Decimal 与 Money 之间不会隐式转换（`MORVA2014/2015/2016/2027`）；只有 Integer 常量（字面量及其 `-`、`+ - *` 组合）在另一侧确定类型时表示 Decimal 或该币种最小单位金额，例如 `o.amount >= 0`、`given o.amount = 15000`、`effects o.refund = -300`。
+- 字面量除数为 0 报 `MORVA2030`；运行时除数为 0 使动作被拒绝。未知函数 `MORVA2028`，参数个数错误 `MORVA2029`。
+- Decimal 字面量写作 `0.25`（最多 18 位小数）。scenario 可给 Decimal 字段赋 Decimal 字面量或 Integer 常量，给 Integer/Money 字段赋 Integer 常量（含负数）。
 
 当前表达式形态：
 
 ```text
 integer
+decimal
 boolean
 path
+-operand
+left + right / left - right / left * right
+function(arguments)
 left == right
 left != right
 left > right
@@ -134,9 +156,9 @@ left <= right
 left || right
 ```
 
-比较的两个操作数仍限于字面量与路径（不递归）。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、算术表达式、字符串字面量、调用表达式或集合；不要根据未来预期自行扩展 grammar。
+比较的两个操作数可以是字面量、路径或算术表达式。以 `(` 开头的谓词默认是谓词分组；若右括号后紧跟算术或比较运算符（如 `(a + b) * c > 0`），该分组按算术操作数解析。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、字符串字面量、除内建函数外的调用表达式或集合；不要根据未来预期自行扩展 grammar。
 
-谓词必须产生 Boolean，`!` 的操作数与 `||` 的两侧同样必须各自产生 Boolean（否则 `MORVA2013`）；即使左侧是常量 `true`，右侧仍会被完整静态检查。模拟时 `||` 从左到右确定短路求值：左侧为 `true` 时不读取右侧运行时状态，左侧为 `false` 时右侧未初始化读取按原契约失败并指向真正被求值的右侧路径。`==/!=` 要求两侧是同一 canonical 标量或同一 enum；`<`、`<=`、`>`、`>=` 只接受 Integer 或 Decimal。非负 Integer 字面量在明确的 Decimal 比较或赋值上下文中是精确 Decimal 常量，例如 `balance >= 0` 和 `effects account.balance = 0` 合法；Integer 路径与 Decimal 路径之间没有隐式转换。Entity 只能作为字段路径中间类型，不能整体比较或赋值。
+谓词必须产生 Boolean，`!` 的操作数与 `||` 的两侧同样必须各自产生 Boolean（否则 `MORVA2013`）；即使左侧是常量 `true`，右侧仍会被完整静态检查。模拟时 `||` 从左到右确定短路求值：左侧为 `true` 时不读取右侧运行时状态，左侧为 `false` 时右侧未初始化读取按原契约失败并指向真正被求值的右侧路径。`==/!=` 要求两侧是同一 canonical 标量或同一 enum；`<`、`<=`、`>`、`>=` 只接受 Integer、Decimal 或同币种 Money。非负 Integer 字面量在明确的 Decimal 比较或赋值上下文中是精确 Decimal 常量，例如 `balance >= 0` 和 `effects account.balance = 0` 合法；Integer 路径与 Decimal 路径之间没有隐式转换。Entity 只能作为字段路径中间类型，不能整体比较或赋值。
 
 ### 明显矛盾检查
 
@@ -171,6 +193,8 @@ implementation_hint {
 }
 ```
 
+`atomic`、`idempotent`、`timeout`、`retry` 是关键声明，`implementation_hint` 是提示类声明。`check --strict` / `simulate --strict` 会让未执行的关键声明失败（见 CLI 文档）。
+
 这些内容只以 `SoftBehavior { kind, span }` provenance 进入 AST；参数、路径和 block 正文仍被丢弃，不进入行为语义、静态证明或模拟。显式 analysis 和 CLI `check` 会为每个源码项报告一个 `MORVA5002` warning，span 只覆盖其 keyword，消息说明该项未被语义验证或模拟执行。旧 `check()` API、`parse`/`inspect`/`simulate` 输出和成功退出码不变；拼写错误或其他未知 action 项仍会失败。
 
 Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，其中再次出现白名单词不会产生额外 warning。每个 `implementation_hint` block（包括嵌套 block）是一个 item；block 闭合后同一逻辑行不得继续出现其他 action item，否则解析失败（`MORVA1018`）。
@@ -185,13 +209,21 @@ Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，
 
 ## 8. 模拟语义
 
-模拟仅解释直接 entity 字段状态，值为 enum、Boolean 或 Integer。状态不跨 scenario 保存。所有读取都要求此前由 given 或 effect 初始化。
+模拟仅解释直接 entity 字段状态，值为 enum、Boolean、Integer、Decimal 或 Money。状态不跨 scenario 保存。所有读取都要求此前由 given 或 effect 初始化。
 
-Effects 按源码顺序生效，Integer `+=/-=` 使用 checked arithmetic。失败不回滚内存报告中的已发生变化，但不会提交到任何外部系统。
+Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使用 checked arithmetic。动作是原子的：只有 requires、effects、不变量和 ensures 全部通过才提交。
+
+报告区分三种状态：
+
+- **前态**（`initial`）：given 建立的状态。
+- **尝试状态**（`state` 与 `changes`）：运行停止时的试算结果，失败时只作诊断轨迹。
+- **已提交状态**（`committed_state()`）：成功时为后态；业务失败时等于前态；given 失败时不存在。后续步骤只能读取它，不能读取失败轨迹。
+
+结果分类（`outcome`）：`committed`；`rejected`（前置、溢出、不变量或后置失败，整体回滚）；`expectation_failed`（动作已提交，只是 scenario `expect` 未命中，属于测试断言失败而非业务失败）；`invalid_scenario`（given 无法建立前态）。所有结果都不写入外部系统。
 
 ## 9. 不受支持的语法/语义
 
-当前不支持负整数字面量、Decimal/String/ID 字面量、逻辑运算、函数调用、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、事件、时间、重试执行、IO 或通用代码块。
+当前不支持 String/ID 字面量、`&&` 逻辑运算、内建数值函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、事件、时间、重试执行、IO 或通用代码块。
 
 ## 10. 稳定性说明
 

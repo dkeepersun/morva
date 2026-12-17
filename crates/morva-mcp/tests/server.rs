@@ -183,7 +183,7 @@ fn the_capability_resource_serves_the_core_inventory_deterministically() {
     assert!(text.contains("\"declarations\": [\n      \"system\","));
     assert!(text.contains("\"soft_behaviors\": [\n      \"atomic\","));
     assert!(text.contains("\"unsupported\": ["));
-    assert!(text.contains("\"version\": 1"));
+    assert!(text.contains("\"version\": 3"));
 }
 
 fn payload_of_resource(line: &str) -> String {
@@ -392,4 +392,47 @@ fn requests_are_isolated_and_leave_no_filesystem_trace() {
     // The logical source names never touch the filesystem.
     assert!(!std::path::Path::new("bad.morva").exists());
     assert!(!std::path::Path::new("ok.morva").exists());
+}
+
+fn strict_call(id: u64, name: &str, source: &str, scenario: Option<&str>, strict: &str) -> String {
+    let call = tool_call(id, name, &[("main.morva", source)], scenario);
+    call.replacen(
+        "\"arguments\":{",
+        &format!("\"arguments\":{{\"strict\":{strict},"),
+        1,
+    )
+}
+
+const IDEMPOTENT: &str = "system Finance {\nentity Batch {\nx: Integer\n}\naction Apply(b: Batch) {\nidempotent by b.x\neffects b.x += 1\n}\nscenario Trial {\ngiven b.x = 1\nrun Apply(b)\nexpect b.x == 2\n}\n}\n";
+
+#[test]
+fn strict_check_and_simulate_block_unexecuted_critical_declarations() {
+    let compatible = strict_call(2, "morva_check", IDEMPOTENT, None, "false");
+    let strict = strict_call(3, "morva_check", IDEMPOTENT, None, "true");
+    let simulate = strict_call(4, "morva_simulate", IDEMPOTENT, Some("Trial"), "true");
+    let (lines, _) = session(&[INITIALIZE, &compatible, &strict, &simulate]);
+
+    let payload = payload_of(&lines[1]);
+    assert!(payload.contains("\"success\": true"));
+    assert!(payload.contains("\"severity\": \"warning\""));
+    assert!(payload.contains("\"criticality\": \"critical\""));
+
+    let payload = payload_of(&lines[2]);
+    assert!(payload.contains("\"success\": false"));
+    assert!(payload.contains("\"severity\": \"error\""));
+    assert!(payload.contains("\"reason\": \"critical_declaration_not_executed\""));
+    assert!(payload.contains("\"source\": \"main.morva\""));
+
+    let payload = payload_of(&lines[3]);
+    assert!(payload.contains("\"code\": \"MORVA4004\""));
+    assert!(payload.contains("\"success\": false"));
+}
+
+#[test]
+fn strict_must_be_a_boolean_on_check_or_simulate() {
+    let wrong_type = strict_call(2, "morva_check", IDEMPOTENT, None, "\"yes\"");
+    let wrong_tool = strict_call(3, "morva_parse", IDEMPOTENT, None, "true");
+    let (lines, _) = session(&[INITIALIZE, &wrong_type, &wrong_tool]);
+    assert!(lines[1].contains("-32602"), "{}", lines[1]);
+    assert!(lines[2].contains("-32602"), "{}", lines[2]);
 }

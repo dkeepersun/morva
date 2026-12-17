@@ -776,7 +776,7 @@ fn ordered_comparisons_require_integer_or_decimal_operands() {
         .expect("Boolean ordering must be rejected");
     assert_eq!(
         diagnostic.message,
-        "operator '>' requires Integer or Decimal operands, found Boolean and Boolean"
+        "operator '>' requires Integer, Decimal, or same-currency Money operands, found Boolean and Boolean"
     );
     let start = source
         .find("enabled > false")
@@ -827,7 +827,7 @@ fn compound_effects_require_integer_target_and_value() {
     assert_eq!(matching.len(), 1);
     assert_eq!(
         matching[0].message,
-        "operator '+=' requires Integer target and value, found Boolean and Integer"
+        "operator '+=' requires numeric target and value of the same type, found Boolean and Integer"
     );
     let start = source
         .find("switch.enabled += 1")

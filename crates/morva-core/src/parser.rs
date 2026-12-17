@@ -475,16 +475,104 @@ impl Parser {
                 return Err(self.error("MORVA1026", "expected ')' to close the grouped predicate"));
             }
             let closing = self.bump().span;
+            let group = Expr {
+                kind: inner.kind,
+                span: Span::covering(opening, closing),
+            };
+            // `(a + b) * c > 0`: a leading group followed by an arithmetic or
+            // comparison operator is an arithmetic operand, not a predicate.
+            if self.at_arithmetic_or_comparison_operator() {
+                let operand = self.term_rest(group)?;
+                let operand = self.additive_rest(operand)?;
+                return self.comparison_rest(operand);
+            }
+            return Ok(group);
+        }
+        self.comparison()
+    }
+
+    fn at_arithmetic_or_comparison_operator(&self) -> bool {
+        ['+', '-', '*', '/', '>', '<']
+            .iter()
+            .any(|symbol| self.at_symbol(*symbol))
+            || ["==", "!=", ">=", "<="]
+                .iter()
+                .any(|operator| self.at_operator(operator))
+    }
+
+    fn additive(&mut self) -> Result<Expr, Vec<Diagnostic>> {
+        let left = self.term()?;
+        self.additive_rest(left)
+    }
+
+    fn additive_rest(&mut self, mut left: Expr) -> Result<Expr, Vec<Diagnostic>> {
+        loop {
+            let operator = if self.at_symbol('+') {
+                ArithmeticOperator::Add
+            } else if self.at_symbol('-') {
+                ArithmeticOperator::Subtract
+            } else {
+                return Ok(left);
+            };
+            self.bump();
+            let right = self.term()?;
+            left = arithmetic(left, operator, right);
+        }
+    }
+
+    fn term(&mut self) -> Result<Expr, Vec<Diagnostic>> {
+        let left = self.factor()?;
+        self.term_rest(left)
+    }
+
+    fn term_rest(&mut self, mut left: Expr) -> Result<Expr, Vec<Diagnostic>> {
+        loop {
+            if self.at_symbol('/') {
+                return Err(self.error(
+                    "MORVA1027",
+                    "division has no operator; use an explicitly rounding function such as div_floor(a, b) or div_half_up(a, b)",
+                ));
+            }
+            if !self.at_symbol('*') {
+                return Ok(left);
+            }
+            self.bump();
+            let right = self.factor()?;
+            left = arithmetic(left, ArithmeticOperator::Multiply, right);
+        }
+    }
+
+    fn factor(&mut self) -> Result<Expr, Vec<Diagnostic>> {
+        if self.at_symbol('-') {
+            let operator_span = self.bump().span;
+            let operand = self.factor()?;
+            let span = Span::covering(operator_span, operand.span);
+            return Ok(Expr {
+                kind: ExprKind::Negate(Box::new(operand)),
+                span,
+            });
+        }
+        if self.at_symbol('(') {
+            let opening = self.bump().span;
+            let inner = self.additive()?;
+            if !self.at_symbol(')') {
+                return Err(self.error("MORVA1026", "expected ')' to close the grouped expression"));
+            }
+            let closing = self.bump().span;
             return Ok(Expr {
                 kind: inner.kind,
                 span: Span::covering(opening, closing),
             });
         }
-        self.comparison()
+        self.primary()
     }
 
     fn comparison(&mut self) -> Result<Expr, Vec<Diagnostic>> {
-        let left = self.primary()?;
+        let left = self.additive()?;
+        self.comparison_rest(left)
+    }
+
+    fn comparison_rest(&mut self, left: Expr) -> Result<Expr, Vec<Diagnostic>> {
         let operator = if self.at_operator("==") {
             Some(BinaryOperator::Equal)
         } else if self.at_operator("!=") {
@@ -502,7 +590,7 @@ impl Parser {
         };
         if let Some(operator) = operator {
             self.bump();
-            let right = self.primary()?;
+            let right = self.additive()?;
             let span = Span::covering(left.span, right.span);
             Ok(Expr {
                 kind: ExprKind::Binary {
@@ -539,6 +627,46 @@ impl Parser {
                 Ok(Expr {
                     kind: ExprKind::Boolean(value == "true"),
                     span: token.span,
+                })
+            }
+            TokenKind::Decimal(text) => {
+                let literal = parse_decimal(text).ok_or_else(|| {
+                    vec![Diagnostic::new(
+                        "MORVA1012",
+                        "decimal literal exceeds the supported precision",
+                        token.span,
+                    )]
+                })?;
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Decimal(literal),
+                    span: token.span,
+                })
+            }
+            TokenKind::Identifier(_) if self.next_is_symbol('(') => {
+                let function = self.reference_name("expected a function name")?;
+                self.bump();
+                let mut arguments = Vec::new();
+                if !self.at_symbol(')') {
+                    loop {
+                        arguments.push(self.additive()?);
+                        if self.at_symbol(',') {
+                            self.bump();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if !self.at_symbol(')') {
+                    return Err(self.error("MORVA1026", "expected ')' to close the call"));
+                }
+                let closing = self.bump().span;
+                Ok(Expr {
+                    span: Span::covering(function.span, closing),
+                    kind: ExprKind::Call {
+                        function,
+                        arguments,
+                    },
                 })
             }
             TokenKind::Identifier(_) => {
@@ -715,7 +843,27 @@ impl Parser {
     }
 
     fn type_name(&mut self, message: &str) -> Result<Name, Vec<Diagnostic>> {
-        self.reference_name(message)
+        let name = self.reference_name(message)?;
+        if name.text != "Money" || !self.at_symbol('<') {
+            return Ok(name);
+        }
+        // `Money<PHP>` is one type name; the checker validates the currency.
+        self.bump();
+        let currency = self.reference_name("expected a currency code in Money<...>")?;
+        if !self.at_symbol('>') {
+            return Err(self.error("MORVA1020", "expected '>' after the Money currency"));
+        }
+        let closing = self.bump().span;
+        Ok(Name {
+            text: format!("Money<{}>", currency.text),
+            span: Span::covering(name.span, closing),
+        })
+    }
+
+    fn next_is_symbol(&self, expected: char) -> bool {
+        self.tokens
+            .get(self.cursor + 1)
+            .is_some_and(|token| token.kind == TokenKind::Symbol(expected))
     }
 
     fn reference_name(&mut self, message: &str) -> Result<Name, Vec<Diagnostic>> {
@@ -807,6 +955,31 @@ impl Parser {
     fn error(&self, code: &'static str, message: &str) -> Vec<Diagnostic> {
         vec![Diagnostic::new(code, message, self.current().span)]
     }
+}
+
+fn arithmetic(left: Expr, operator: ArithmeticOperator, right: Expr) -> Expr {
+    let span = Span::covering(left.span, right.span);
+    Expr {
+        kind: ExprKind::Arithmetic {
+            left: Box::new(left),
+            operator,
+            right: Box::new(right),
+        },
+        span,
+    }
+}
+
+/// Parses `digits.digits` into an exact mantissa and scale. Scale is capped
+/// at 18 fraction digits and the mantissa must fit in 96 bits so later exact
+/// arithmetic keeps head room in `i128`.
+fn parse_decimal(text: &str) -> Option<DecimalLiteral> {
+    let (whole, fraction) = text.split_once('.')?;
+    let scale = u32::try_from(fraction.len()).ok()?;
+    if scale > 18 {
+        return None;
+    }
+    let mantissa = format!("{whole}{fraction}").parse::<i128>().ok()?;
+    (mantissa < (1i128 << 96)).then_some(DecimalLiteral { mantissa, scale })
 }
 
 fn identifier_text(token: &Token) -> Option<&str> {

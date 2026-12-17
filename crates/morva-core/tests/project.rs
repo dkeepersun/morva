@@ -360,7 +360,21 @@ fn collect_expr_spans(expression: &Expr, spans: &mut Vec<Span>) {
             collect_expr_spans(left, spans);
             collect_expr_spans(right, spans);
         }
-        ExprKind::Integer(_) | ExprKind::Boolean(_) => {}
+        ExprKind::Negate(operand) => collect_expr_spans(operand, spans),
+        ExprKind::Arithmetic { left, right, .. } => {
+            collect_expr_spans(left, spans);
+            collect_expr_spans(right, spans);
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => {
+            spans.push(function.span);
+            for argument in arguments {
+                collect_expr_spans(argument, spans);
+            }
+        }
+        ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => {}
     }
 }
 

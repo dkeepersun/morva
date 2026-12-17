@@ -568,12 +568,21 @@ impl<'a> Projector<'a> {
             ResolvedType::Entity(entity) => TypeRef::Entity {
                 semantic_key: format!("entity:{}", entity.name.text),
             },
+            // Unreachable in a successful projection: `named_type` rejects
+            // Money before any reference is typed.
+            ResolvedType::Money(_) => TypeRef::Builtin { name: "Money" },
         }
     }
 
     fn named_type(&self, name: &Name) -> Result<ResolvedType<'a>, ProtocolBuildError> {
-        semantic::resolve_type(name, &self.index)
-            .ok_or_else(|| projection_error(format!("unresolved type '{}'", name.text)))
+        match semantic::resolve_type(name, &self.index) {
+            Some(ResolvedType::Money(_)) => Err(projection_error(format!(
+                "type '{}' is not projected by checked-semantics protocol v1",
+                name.text
+            ))),
+            Some(resolved) => Ok(resolved),
+            None => Err(projection_error(format!("unresolved type '{}'", name.text))),
+        }
     }
 }
 
@@ -1005,6 +1014,12 @@ impl<'a> Projector<'a> {
                 resolved_type: TypeRef::Builtin { name: "Boolean" },
                 location: source_location(expression.span),
             }),
+            ExprKind::Decimal(_)
+            | ExprKind::Negate(_)
+            | ExprKind::Arithmetic { .. }
+            | ExprKind::Call { .. } => Err(projection_error(
+                "decimal literals and arithmetic are not projected by checked-semantics protocol v1",
+            )),
         }
     }
 
@@ -1028,6 +1043,10 @@ impl<'a> Projector<'a> {
             ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. } => {
                 OperandShape::Typed(ResolvedType::Builtin(semantic::BuiltinType::Boolean))
             }
+            ExprKind::Decimal(_)
+            | ExprKind::Negate(_)
+            | ExprKind::Arithmetic { .. }
+            | ExprKind::Call { .. } => OperandShape::Unbound,
         }
     }
 

@@ -11,8 +11,8 @@ mod json_parse;
 use std::io::{BufRead, Write};
 
 use json_parse::ParsedJson;
-use morva_core::Project;
 use morva_core::json::Json;
+use morva_core::{CheckMode, Project};
 use morva_machine::{MachineModel, NamedSource, SimulateOutcome};
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -336,9 +336,25 @@ never interpreted as a file path, URL, or command.",
     ])
 }
 
-fn tool_definition(name: &str, description: &str, with_scenario: bool) -> Json {
+fn tool_definition(name: &str, description: &str, with_scenario: bool, with_strict: bool) -> Json {
     let mut properties = vec![("sources", source_bundle_schema())];
     let mut required = vec![Json::string("sources")];
+    if with_strict {
+        properties.push((
+            "strict",
+            Json::Object(vec![
+                ("type", Json::string("boolean")),
+                (
+                    "description",
+                    Json::string(
+                        "Optional, default false. When true, critical declarations that Morva only \
+parses (atomic, idempotent, timeout, retry) fail with severity error and reason \
+critical_declaration_not_executed instead of a warning.",
+                    ),
+                ),
+            ]),
+        ));
+    }
     if with_scenario {
         properties.push((
             "scenario",
@@ -378,11 +394,13 @@ fn handle_tools_list(id: Json) -> Json {
 morva.cli check payload (diagnostics with logical source, line/column, and local span). No file, \
 shell, or network access.",
                     false,
+                    true,
                 ),
                 tool_definition(
                     "morva_parse",
                     "Read-only: return the structured AST payload for an in-memory Morva source \
 bundle. No file, shell, or network access.",
+                    false,
                     false,
                 ),
                 tool_definition(
@@ -390,11 +408,13 @@ bundle. No file, shell, or network access.",
                     "Read-only: return the modeled/unmodeled semantic summary payload for an \
 in-memory Morva source bundle. No file, shell, or network access.",
                     false,
+                    false,
                 ),
                 tool_definition(
                     "morva_simulate",
                     "Read-only: simulate one scenario of an in-memory Morva source bundle and \
 return the seven-phase report payload. State exists only in request-private memory.",
+                    true,
                     true,
                 ),
             ]),
@@ -495,6 +515,22 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         Ok(bundle) => bundle,
         Err(message) => return error_response(id, -32602, &message),
     };
+    let mode = match arguments.and_then(|arguments| arguments.get("strict")) {
+        None => CheckMode::Compatible,
+        Some(ParsedJson::Bool(false)) if command == "check" || command == "simulate" => {
+            CheckMode::Compatible
+        }
+        Some(ParsedJson::Bool(true)) if command == "check" || command == "simulate" => {
+            CheckMode::Strict
+        }
+        Some(_) => {
+            return error_response(
+                id,
+                -32602,
+                "'strict' must be a boolean and only applies to morva_check and morva_simulate",
+            );
+        }
+    };
     let scenario = if command == "simulate" {
         let scenario = arguments
             .and_then(|arguments| arguments.get("scenario"))
@@ -536,7 +572,7 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         project: &project,
     };
     if command == "check" {
-        let (success, items) = morva_machine::check_result(&model);
+        let (success, items) = morva_machine::check_result_with_mode(&model, mode);
         return tool_result(id, &diagnostics_envelope("check", success, items));
     }
     // parse, inspect, and simulate require a clean semantic check first,
@@ -566,7 +602,7 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         }
         "simulate" => {
             let scenario = scenario.expect("simulate always carries a scenario");
-            match morva_machine::simulate_report(&model, &scenario) {
+            match morva_machine::simulate_report_with_mode(&model, &scenario, mode) {
                 SimulateOutcome::Selection(item) => {
                     diagnostics_envelope("simulate", false, vec![item])
                 }
