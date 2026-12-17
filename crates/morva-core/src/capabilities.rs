@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 3;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -75,6 +75,16 @@ fn construct_support() -> Vec<ConstructSupport> {
         ),
         item(
             "scenario given, run, and expect",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
+            "multi-run scenario steps with per-step expects",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
+            "dispatch to the one enabled handler action",
             SupportLevel::Executable,
             Criticality::Critical,
         ),
@@ -161,7 +171,7 @@ pub fn capabilities() -> CapabilityInventory {
             "optional fields",
             "quantifiers",
             "date, time, and duration types",
-            "multi-run scenarios",
+            "checked-semantics protocol projection of dispatch and multi-run scenarios",
             "module scoping and qualified names",
             "state machine semantics for lifecycle",
             "machine-readable output formats",

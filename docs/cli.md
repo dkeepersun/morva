@@ -143,7 +143,14 @@ deterministic state changes and final state with explicitly typed values
 `failure` object carrying the phase, runtime message, and the responsible real
 source location. It also carries `outcome`, `action_committed`, `initial_state`,
 and `committed_state` (the accepted post-state, the pre-state after a rejection,
-or `null` for an invalid scenario); `state` remains the attempted state. Scenario-selection errors reuse the machine diagnostic shape
+or `null` for an invalid scenario); `state` remains the attempted state.
+Since DKS-1195 the report also carries `failed_step` (the 1-based index of the
+first step that was not committed, or `null`), `failure.step`, and `steps`:
+one object per attempted run with `index`, `run` (the run target as written),
+`action` (the executed action; for a dispatch the one enabled handler, or
+`null`), the six action phases, `changes`, `outcome`, `committed_state`, and
+`failure`. A single-run scenario has one step and its other fields are
+unchanged. Scenario-selection errors reuse the machine diagnostic shape
 with exit `1`; no PASS/FAIL text or human phase table mixes into machine
 output.
 
@@ -167,3 +174,9 @@ ensures failure; the whole transition is rolled back), or `invalid_scenario`
 committed)` and a `committed state (rolled back to pre-state):` block (or
 `committed state: <none>`) follows, so a failed trace is never presented as an
 accepted post-state.
+
+A scenario with several runs prints `phases (givens, then the last attempted
+step):`, then a `steps:` list with each step's run target, the action it
+executed (`Success -> SucceedPending`), its outcome and its changes, and a
+`failed step: N` line when a step was not committed. Simulation stops at the
+first such step.

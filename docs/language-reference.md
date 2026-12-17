@@ -115,7 +115,46 @@ scenario NormalConfirmation {
 }
 ```
 
-结构必须严格为 `given* → 恰好一个 run → expect+`。given 只支持 `=`；run 实参按位置绑定 action 的 entity 参数且必须互异。scenario 值支持 enum member、Boolean、Integer 常量、Decimal 字面量和 Money 常量（最小单位）。
+结构为 `given* → (run expect*)+`，且整个 scenario 至少有一个 expect（`MORVA3005`）。given 只能出现在第一个 run 之前（`MORVA3003`）；没有 run 报 `MORVA3004`。given 只支持 `=`；同一个 run 的实参按位置绑定 entity 参数且必须互异。scenario 值支持 enum member、Boolean、Integer 常量、Decimal 字面量和 Money 常量（最小单位）。
+
+#### 多步（DKS-1195）
+
+一个 scenario 可以有多个 run，每个 run 与紧随其后的 expect 构成一步：
+
+```morva
+scenario PartialRefunds {
+  given r.gross = 300
+  given r.refunded = 0
+  run Refund(r)
+  expect r.refunded == 100
+  run Refund(r)
+  expect r.refunded == 200
+}
+```
+
+同一个实参名在所有步骤中指同一个实体实例，因此必须绑定同一 entity 类型（`MORVA3016`）。
+
+### Dispatch（DKS-1195）
+
+`dispatch` 把一个事件映射到若干处理 action，`run` 时由当前已提交状态决定执行哪一个：
+
+```morva
+dispatch Success(b: Attempt) { SucceedPending, SucceedAfterRelease, SucceedIgnored }
+
+scenario Replay {
+  given b.status = Held
+  run Timeout(b)
+  run Success(b)
+  expect b.status == Paid
+}
+```
+
+- 处理 action 用逗号或换行分隔，至少一个且不重复（`MORVA3015`），必须是已声明的 action（`MORVA3013`），参数类型须与 dispatch 逐位相同（`MORVA3014`）。dispatch 参数必须是 entity 类型。
+- dispatch 与 action 共用 run 目标名空间，同名报 `MORVA3001`。
+- 运行时对每个处理 action 的 `requires` 和 action `invariant` 求值：恰好一个成立才执行它；一个都不成立或多于一个成立时，该步在 requires 阶段被拒绝。求值出错（例如读取未初始化字段）会直接报告，不会被当作"不成立"跳过。
+- 严格模式检查所有处理 action 的关键软行为。
+
+完整示例见 `examples/payout-replay.morva`：6 个状态 × 3 个事件，长度 1–6 的全部 1092 条事件序列由测试原生回放。
 
 ## 4. 表达式
 
@@ -203,7 +242,7 @@ Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，
 
 - 声明、字段、参数和 enum member 在各自检查范围内必须唯一。
 - 类型短名当前全局解析；跨容器同名类型是歧义。
-- action 与 scenario 名必须各自在全局唯一，以支持无模块限定的模拟选择。
+- action（含 dispatch）与 scenario 名必须各自在全局唯一，以支持无模块限定的模拟选择。
 - 语言关键字、行为关键字和 Boolean 字面量不能用作普通声明名。
 - `given`、`run`、`expect` 是 scenario 项开头的上下文关键字，在其他名称位置可合法使用。
 
@@ -217,13 +256,15 @@ Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使�
 
 - **前态**（`initial`）：given 建立的状态。
 - **尝试状态**（`state` 与 `changes`）：运行停止时的试算结果，失败时只作诊断轨迹。
-- **已提交状态**（`committed_state()`）：成功时为后态；业务失败时等于前态；given 失败时不存在。后续步骤只能读取它，不能读取失败轨迹。
+- **已提交状态**（`committed_state()`）：成功时为后态；业务失败时等于失败那一步的前态；given 失败时不存在。后续步骤只能读取它，不能读取失败轨迹。
+
+多步 scenario 中，每一步都在上一步已提交状态的副本上试算，`steps` 按顺序记录每一步的执行 action、阶段、变更、结果和已提交状态快照。遇到第一个未提交的步骤（rejected 或 expectation_failed）即停止，后续 run 不执行；`failed_step()` 与失败信息中的 `step` 给出这一步的序号（从 1 起）。顶层 `phases` 为 givens 加上最后尝试的那一步，`changes` 为所有步骤的变更，`action` 为最后尝试的步骤所执行的 action。单个 run 的 scenario 只有一步，其余报告字段与此前一致。
 
 结果分类（`outcome`）：`committed`；`rejected`（前置、溢出、不变量或后置失败，整体回滚）；`expectation_failed`（动作已提交，只是 scenario `expect` 未命中，属于测试断言失败而非业务失败）；`invalid_scenario`（given 无法建立前态）。所有结果都不写入外部系统。
 
 ## 9. 不受支持的语法/语义
 
-当前不支持 String/ID 字面量、`&&` 逻辑运算、内建数值函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、事件、时间、重试执行、IO 或通用代码块。
+当前不支持 String/ID 字面量、`&&` 逻辑运算、内建数值函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、集合、时间、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
 
 ## 10. 稳定性说明
 

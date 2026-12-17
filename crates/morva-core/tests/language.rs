@@ -1677,7 +1677,7 @@ fn capability_inventory_matches_public_language_behavior() {
 
     assert_eq!(
         inventory.declarations,
-        ["system", "entity", "enum", "action", "scenario"]
+        ["system", "entity", "enum", "action", "dispatch", "scenario"]
     );
 
     for kind in &inventory.compatibility_containers {

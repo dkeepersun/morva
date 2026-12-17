@@ -688,6 +688,12 @@ impl<'a> Projector<'a> {
                         self.scenario_node(scenario, container_path)?,
                     ));
                 }
+                Declaration::Dispatch(dispatch) => {
+                    return Err(projection_error(format!(
+                        "dispatch '{}' is not representable in checked-semantics v1",
+                        dispatch.name.text
+                    )));
+                }
                 Declaration::System(_) => {
                     return Err(projection_error("nested system in a checked document"));
                 }
@@ -826,6 +832,17 @@ impl<'a> Projector<'a> {
         scenario: &'a Scenario,
         container_path: &[ContainerRef],
     ) -> Result<ScenarioNode, ProtocolBuildError> {
+        let runs = scenario
+            .items
+            .iter()
+            .filter(|item| matches!(item, ScenarioItem::Run(_)))
+            .count();
+        if runs > 1 {
+            return Err(projection_error(format!(
+                "multi-run scenario '{}' is not representable in checked-semantics v1",
+                scenario.name.text
+            )));
+        }
         let run = scenario
             .items
             .iter()
@@ -1475,7 +1492,7 @@ fn collect_source_declarations(
             Declaration::Entity(item) => output.push(("entity", item.name.text.clone())),
             Declaration::Action(item) => output.push(("action", item.name.text.clone())),
             Declaration::Scenario(item) => output.push(("scenario", item.name.text.clone())),
-            Declaration::System(_) => {}
+            Declaration::Dispatch(_) | Declaration::System(_) => {}
         }
     }
 }

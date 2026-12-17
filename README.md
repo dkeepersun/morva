@@ -16,7 +16,7 @@ The current v0.1 scope is intentionally small:
 - duplicate-name, type, field-path, enum-member, effect-target, canonical expression type, comparison, and effect-value checks;
 - deterministic `check`, `parse`, and `inspect` commands with source diagnostics;
 - file-or-directory input, so one system can be split across independently maintained `.morva` files;
-- pure in-memory simulation for one-action scenarios using enum, Boolean, and Integer state;
+- pure in-memory simulation of single- and multi-run scenarios, with per-step expects, committed snapshots, the first failed step, and `dispatch` events that run the one enabled handler action;
 - compatibility parsing for broader declarations and documented soft behavior already used by the example;
 - explicit non-fatal `check` warnings when compatibility containers or action soft behavior are parsed without corresponding validation or execution.
 

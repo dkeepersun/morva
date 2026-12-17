@@ -1236,8 +1236,8 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v3\n"));
-    assert!(stdout.contains("\ndeclarations: system, entity, enum, action, scenario\n"));
+    assert!(stdout.starts_with("capabilities: v4\n"));
+    assert!(stdout.contains("\ndeclarations: system, entity, enum, action, dispatch, scenario\n"));
     assert!(stdout.contains(
         "\nexpression forms: path reference, Integer literal, Boolean literal, binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call\n"
     ));
@@ -1506,7 +1506,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 3"));
+    assert!(stdout.contains("\"version\": 4"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",
@@ -1521,7 +1521,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     // The JSON view consumes the same core inventory as the human view.
     let human = morva(&["capabilities"]);
     let human_text = text(&human.stdout);
-    assert!(human_text.contains("declarations: system, entity, enum, action, scenario"));
+    assert!(human_text.contains("declarations: system, entity, enum, action, dispatch, scenario"));
     assert!(stdout.contains("\"scenario\"\n    ],"));
 }
 
@@ -1609,4 +1609,59 @@ fn json_simulate_marks_failed_and_not_run_phases_with_a_located_failure() {
     let stdout = text(&unknown.stdout);
     assert!(stdout.contains("\"code\": \"MORVA4001\""));
     assert!(stdout.contains("\"success\": false"));
+}
+
+#[test]
+fn multi_run_scenarios_report_each_step_and_the_first_failed_step() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/payout-replay.morva");
+    let path = path.to_str().unwrap();
+    let human = morva(&["simulate", path, "TimeoutThenSuccessThenFailure"]);
+    assert!(human.status.success(), "{}", text(&human.stderr));
+    let stdout = text(&human.stdout);
+    assert!(stdout.contains("\nsteps:\n  1. Timeout -> TimeoutWhileHeld: committed\n"));
+    assert!(stdout.contains("\n  3. Failure -> FailAfterPayment: committed\n"));
+
+    let json = morva(&[
+        "simulate",
+        "--format",
+        "json",
+        path,
+        "TimeoutThenSuccessThenFailure",
+    ]);
+    let stdout = text(&json.stdout);
+    assert!(stdout.contains("\"failed_step\": null"));
+    assert!(stdout.contains("\"run\": \"Success\""));
+    assert!(stdout.contains("\"action\": \"SucceedPending\""));
+
+    let failing = temporary_model(
+        "multi-run-failure",
+        b"system S {
+  entity Box { n: Integer }
+  action Dec(b: Box) {
+    requires b.n > 0
+    effects b.n -= 1
+  }
+  scenario Trial {
+    given x.n = 1
+    run Dec(x)
+    expect x.n == 0
+    run Dec(x)
+    expect x.n == 0
+  }
+}
+",
+    );
+    let output = morva(&[
+        "simulate",
+        "--format",
+        "json",
+        failing.to_str().unwrap(),
+        "Trial",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("\"failed_step\": 2"));
+    assert!(stdout.contains("\"step\": 2"));
+    assert!(stdout.contains("\"outcome\": \"rejected\""));
 }

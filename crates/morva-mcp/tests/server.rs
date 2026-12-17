@@ -183,7 +183,7 @@ fn the_capability_resource_serves_the_core_inventory_deterministically() {
     assert!(text.contains("\"declarations\": [\n      \"system\","));
     assert!(text.contains("\"soft_behaviors\": [\n      \"atomic\","));
     assert!(text.contains("\"unsupported\": ["));
-    assert!(text.contains("\"version\": 3"));
+    assert!(text.contains("\"version\": 4"));
 }
 
 fn payload_of_resource(line: &str) -> String {
