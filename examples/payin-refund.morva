@@ -1,0 +1,284 @@
+/* DKS-1191: partial refunds of a settled pay-in, PayHub policy
+   (business-logic-registry finance/funds-core, PayHub design/179 §7).
+   Money<CNY> counts 0.0001, the fee precision. The fee is fixed at
+   settlement from the rate then in force (the snapshot); a refund gives
+   back cut(fee * refunded_after / paid) minus what earlier refunds gave
+   back (the cumulative method), so refunds that add up to the paid amount
+   return exactly the whole fee. The provider keeps its own fee. Each
+   refund is a request entity: it books once. */
+system PayinRefund {
+  entity Pricing {
+    rate: Decimal
+  }
+
+  entity Payin {
+    paid: Money<CNY>
+    fee: Money<CNY>
+    provider_fee: Money<CNY>
+    refunded: Money<CNY>
+    fee_back: Money<CNY>
+    merchant_debit: Money<CNY>
+    provider_debit: Money<CNY>
+    invariant refunded <= paid
+    invariant fee_back <= fee
+    invariant merchant_debit + fee_back == refunded
+  }
+
+  entity Refund {
+    amount: Money<CNY>
+    booked: Boolean
+    fee_back: Money<CNY>
+  }
+
+  // The fee is fixed from the rate in force at settlement.
+  action Settle(o: Payin, p: Pricing) {
+    requires o.paid > 0
+    requires o.refunded == 0
+    effects o.fee = prorate_trunc(o.paid, p.rate, 1)
+  }
+
+  action Reprice(p: Pricing, q: Pricing) {
+    effects p.rate = q.rate
+  }
+
+  // PayHub: truncation.
+  action RefundPart(o: Payin, r: Refund) {
+    requires !r.booked
+    requires r.amount > 0
+    requires o.refunded + r.amount <= o.paid
+    effects {
+      r.fee_back = prorate_trunc(o.fee, o.refunded + r.amount, o.paid) - o.fee_back
+      o.fee_back += r.fee_back
+      o.merchant_debit += r.amount - r.fee_back
+      o.provider_debit += r.amount
+      o.refunded += r.amount
+      r.booked = true
+    }
+    ensures r.fee_back >= 0
+  }
+
+  // The finance/v1 experiment rounds half up; kept for comparison.
+  action RefundPartHalfUp(o: Payin, r: Refund) {
+    requires !r.booked
+    requires r.amount > 0
+    requires o.refunded + r.amount <= o.paid
+    effects {
+      r.fee_back = prorate_half_up(o.fee, o.refunded + r.amount, o.paid) - o.fee_back
+      o.fee_back += r.fee_back
+      o.merchant_debit += r.amount - r.fee_back
+      o.provider_debit += r.amount
+      o.refunded += r.amount
+      r.booked = true
+    }
+    ensures r.fee_back >= 0
+  }
+
+  // Paid 100.0000 at 3%: fee 3.0000. Refunds 33 / 33 / 34 give back
+  // 0.9900, 1.9800 - 0.9900 = 0.9900, 3.0000 - 1.9800 = 1.0200. The rate
+  // changes after settlement; the refunds keep the settled fee.
+  scenario PayHubThreeParts {
+    given p.rate = 0.03
+    given q.rate = 0.05
+    given o.paid = 1000000
+    given o.fee = 0
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 330000
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 330000
+    given r2.booked = false
+    given r2.fee_back = 0
+    given r3.amount = 340000
+    given r3.booked = false
+    given r3.fee_back = 0
+    run Settle(o, p)
+    expect o.fee == 30000
+    run Reprice(p, q)
+    expect p.rate == 0.05
+    run RefundPart(o, r1)
+    expect r1.fee_back == 9900
+    run RefundPart(o, r2)
+    expect r2.fee_back == 9900
+    run RefundPart(o, r3)
+    expect r3.fee_back == 10200
+    expect o.fee_back == o.fee
+    expect o.merchant_debit == o.paid - o.fee
+    expect o.provider_debit == o.paid
+  }
+
+  // PayHub design/179 §7: paid 97.37, fee 2.9211; a 0.01 refund gives
+  // back 0.0003, the rest gives back 2.9208.
+  scenario PayHubSmallThenRest {
+    given o.paid = 973700
+    given o.fee = 29211
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 100
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 973600
+    given r2.booked = false
+    given r2.fee_back = 0
+    run RefundPart(o, r1)
+    expect r1.fee_back == 3
+    run RefundPart(o, r2)
+    expect r2.fee_back == 29208
+    expect o.fee_back == 29211
+  }
+
+  // The finance/v1 case in whole units, paid 100, fee 3; half up: 33/33/34 give back 1/1/1.
+  scenario V1HalfUpThirds {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 33
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 33
+    given r2.booked = false
+    given r2.fee_back = 0
+    given r3.amount = 34
+    given r3.booked = false
+    given r3.fee_back = 0
+    run RefundPartHalfUp(o, r1)
+    expect r1.fee_back == 1
+    run RefundPartHalfUp(o, r2)
+    expect r2.fee_back == 1
+    run RefundPartHalfUp(o, r3)
+    expect r3.fee_back == 1
+    expect o.fee_back == 3
+    expect o.merchant_debit == 97
+  }
+
+  // The finance/v1 case in whole units, paid 100, fee 3; half up: 50/50 give back 2/1.
+  scenario V1HalfUpHalves {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 50
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 50
+    given r2.booked = false
+    given r2.fee_back = 0
+    run RefundPartHalfUp(o, r1)
+    expect r1.fee_back == 2
+    run RefundPartHalfUp(o, r2)
+    expect r2.fee_back == 1
+    expect o.fee_back == 3
+    expect o.merchant_debit == 97
+  }
+
+  // The finance/v1 case in whole units, paid 100, fee 3; truncation (PayHub): 33/33/34 give back 0/1/2.
+  scenario TruncThirds {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 33
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 33
+    given r2.booked = false
+    given r2.fee_back = 0
+    given r3.amount = 34
+    given r3.booked = false
+    given r3.fee_back = 0
+    run RefundPart(o, r1)
+    expect r1.fee_back == 0
+    run RefundPart(o, r2)
+    expect r2.fee_back == 1
+    run RefundPart(o, r3)
+    expect r3.fee_back == 2
+    expect o.fee_back == 3
+    expect o.merchant_debit == 97
+  }
+
+  // The finance/v1 case in whole units, paid 100, fee 3; truncation (PayHub): 50/50 give back 1/2.
+  scenario TruncHalves {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 50
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 50
+    given r2.booked = false
+    given r2.fee_back = 0
+    run RefundPart(o, r1)
+    expect r1.fee_back == 1
+    run RefundPart(o, r2)
+    expect r2.fee_back == 2
+    expect o.fee_back == 3
+    expect o.merchant_debit == 97
+  }
+
+  // Rejected: the same refund twice.
+  scenario RejectDuplicate {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 10
+    given r1.booked = false
+    given r1.fee_back = 0
+    run RefundPart(o, r1)
+    expect o.refunded == 10
+    run RefundPart(o, r1)
+    expect o.refunded == 10
+  }
+
+  // Rejected: refunds beyond the paid amount.
+  scenario RejectOverPaid {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 0
+    given o.fee_back = 0
+    given o.merchant_debit = 0
+    given o.provider_debit = 0
+    given r1.amount = 60
+    given r1.booked = false
+    given r1.fee_back = 0
+    given r2.amount = 41
+    given r2.booked = false
+    given r2.fee_back = 0
+    run RefundPart(o, r1)
+    expect o.refunded == 60
+    run RefundPart(o, r2)
+    expect o.refunded == 60
+  }
+
+  // Rejected: a book that already gave back more fee than was charged
+  // breaks the order's invariant before the refund runs.
+  scenario RejectFeeOverCharged {
+    given o.paid = 100
+    given o.fee = 3
+    given o.refunded = 50
+    given o.fee_back = 4
+    given o.merchant_debit = 46
+    given o.provider_debit = 50
+    given r1.amount = 10
+    given r1.booked = false
+    given r1.fee_back = 0
+    run RefundPart(o, r1)
+    expect o.refunded == 60
+  }
+}

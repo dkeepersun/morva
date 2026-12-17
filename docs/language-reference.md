@@ -156,6 +156,12 @@ scenario Replay {
 
 完整示例见 `examples/payout-replay.morva`：6 个状态 × 3 个事件，长度 1–6 的全部 1092 条事件序列由测试原生回放。
 
+### 按次的业务事件：请求 entity
+
+run 实参只能绑定 entity，所以"每次金额不同的多次退款"写成多个请求 entity（`r1`、`r2`……），金额在 given 里给出，动作用请求上的 `booked` 标记保证同一请求只记一次。`examples/payin-refund.morva`（DKS-1191）用这种写法表达 PayHub 的代收部分退款：手续费在入账时按当时费率定下（快照，之后改费率不影响），每次退还 `prorate_trunc(手续费, 累计退款, 实收) − 已退`（累计法），几次退完与一次退完相同；对照 finance/v1 的半入口径（`prorate_half_up`）。重复退款、超出实收、已退手续费超过原手续费三条拒绝路径各有一个 scenario，`tests/refund.rs` 检查它们在哪一步被拒。
+
+限制：run 还不能直接传金额等值参数，请求个数要在 scenario 里事先声明；集合与"对全部退款求和"见 DKS-1190，幂等键见 DKS-1198。
+
 ## 4. 表达式
 
 ### 数值与金额（DKS-1189）
