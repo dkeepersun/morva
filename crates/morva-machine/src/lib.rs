@@ -893,18 +893,22 @@ pub fn simulate_report_with_mode(
             })
             .collect(),
     );
-    let state = Json::Array(
-        report
-            .state
-            .iter()
-            .map(|(path, value)| {
-                Json::Object(vec![
-                    ("path", Json::string(path)),
-                    ("value", value_json(value)),
-                ])
-            })
-            .collect(),
-    );
+    let state_json = |state: &std::collections::BTreeMap<String, Value>| {
+        Json::Array(
+            state
+                .iter()
+                .map(|(path, value)| {
+                    Json::Object(vec![
+                        ("path", Json::string(path)),
+                        ("value", value_json(value)),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    let state = state_json(&report.state);
+    let initial_state = state_json(&report.initial);
+    let committed_state = report.committed_state().map_or(Json::Null, state_json);
     let failure = match &report.failure {
         None => Json::Null,
         Some(failure) => Json::Object(vec![
@@ -923,6 +927,10 @@ pub fn simulate_report_with_mode(
             ("phases", phases),
             ("changes", changes),
             ("state", state),
+            ("outcome", Json::string(report.outcome.as_str())),
+            ("action_committed", Json::Bool(report.action_committed())),
+            ("initial_state", initial_state),
+            ("committed_state", committed_state),
             ("failure", failure),
         ]),
     }

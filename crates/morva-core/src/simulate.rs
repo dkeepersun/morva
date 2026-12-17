@@ -76,19 +76,98 @@ pub struct SimulationFailure {
     pub span: Span,
 }
 
+/// What a simulation run means for the action's state transition.
+///
+/// A run is a trial: effects are applied to a scratch copy of the pre-state
+/// and only an accepted transition is committed. A business failure (a
+/// precondition, effect, invariant, or postcondition that does not hold)
+/// rejects the whole transition atomically, so nothing that runs after it may
+/// read the attempted values. A missed scenario `expect` is a test failure on
+/// an already committed transition, not a business failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationOutcome {
+    /// Every action phase and every expectation passed.
+    Committed,
+    /// The action committed, but a scenario `expect` did not hold.
+    ExpectationFailed,
+    /// The action was rejected; the committed state is the pre-state.
+    Rejected,
+    /// The scenario could not establish its pre-state; nothing is committed.
+    InvalidScenario,
+}
+
+impl SimulationOutcome {
+    pub const ALL: [Self; 4] = [
+        Self::Committed,
+        Self::ExpectationFailed,
+        Self::Rejected,
+        Self::InvalidScenario,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::ExpectationFailed => "expectation_failed",
+            Self::Rejected => "rejected",
+            Self::InvalidScenario => "invalid_scenario",
+        }
+    }
+
+    fn of_failed_phase(phase: SimulationPhase) -> Self {
+        match phase {
+            SimulationPhase::Givens => Self::InvalidScenario,
+            SimulationPhase::InitialInvariants
+            | SimulationPhase::Requires
+            | SimulationPhase::Effects
+            | SimulationPhase::FinalInvariants
+            | SimulationPhase::Ensures => Self::Rejected,
+            SimulationPhase::Expects => Self::ExpectationFailed,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulationReport {
     pub scenario: String,
     pub action: String,
     pub phases: Vec<PhaseResult>,
+    /// Effects that were attempted, in order. They are committed only when
+    /// [`Self::committed_state`] reflects them.
     pub changes: Vec<StateChange>,
+    /// Pre-state established by the scenario givens.
+    pub initial: BTreeMap<String, Value>,
+    /// Attempted state: the trial state when the run stopped. On a rejected
+    /// run this is a diagnostic trace, not a state anything may build on.
     pub state: BTreeMap<String, Value>,
+    pub outcome: SimulationOutcome,
     pub failure: Option<SimulationFailure>,
 }
 
 impl SimulationReport {
     pub fn succeeded(&self) -> bool {
         self.failure.is_none()
+    }
+
+    /// True when the action's transition was accepted, even if a scenario
+    /// expectation then failed.
+    pub fn action_committed(&self) -> bool {
+        matches!(
+            self.outcome,
+            SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed
+        )
+    }
+
+    /// The only state a later step may read: the post-state of an accepted
+    /// transition, the unchanged pre-state of a rejected one, or `None` when
+    /// the scenario never established a pre-state.
+    pub fn committed_state(&self) -> Option<&BTreeMap<String, Value>> {
+        match self.outcome {
+            SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed => {
+                Some(&self.state)
+            }
+            SimulationOutcome::Rejected => Some(&self.initial),
+            SimulationOutcome::InvalidScenario => None,
+        }
     }
 }
 
@@ -227,7 +306,9 @@ pub fn simulate_with_mode(
         action: action.name.text.clone(),
         phases: Vec::new(),
         changes: Vec::new(),
+        initial: BTreeMap::new(),
         state: BTreeMap::new(),
+        outcome: SimulationOutcome::Committed,
         failure: None,
     };
 
@@ -279,6 +360,7 @@ pub fn simulate_with_mode(
         }
     }
     pass(&mut report, SimulationPhase::Givens);
+    report.initial = report.state.clone();
 
     for binding in &bindings {
         let context = EvaluationContext {
@@ -876,6 +958,7 @@ fn fail(
         phase,
         passed: false,
     });
+    report.outcome = SimulationOutcome::of_failed_phase(phase);
     report.failure = Some(SimulationFailure {
         phase,
         message: message.into(),

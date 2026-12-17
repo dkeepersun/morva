@@ -141,7 +141,9 @@ all seven phases in fixed order (each `passed`, `failed`, or `not_run`),
 deterministic state changes and final state with explicitly typed values
 (`boolean`, `integer` as a decimal string, `enum` with type and member), and a
 `failure` object carrying the phase, runtime message, and the responsible real
-source location. Scenario-selection errors reuse the machine diagnostic shape
+source location. It also carries `outcome`, `action_committed`, `initial_state`,
+and `committed_state` (the accepted post-state, the pre-state after a rejection,
+or `null` for an invalid scenario); `state` remains the attempted state. Scenario-selection errors reuse the machine diagnostic shape
 with exit `1`; no PASS/FAIL text or human phase table mixes into machine
 output.
 
@@ -155,4 +157,13 @@ morva map <file>
 
 Machine-readable diagnostics and configuration should be introduced only when editor or automation integration begins.
 
-`simulate` prints its selected action, fixed execution phases, state changes, final in-memory state, and PASS/FAIL result. A successful simulation exits `0`; a model or runtime failure exits `1`. It never executes implementation hints or accesses external state.
+`simulate` prints its selected action, fixed execution phases, state changes, final in-memory state, an `outcome:` line, and PASS/FAIL result. A successful simulation exits `0`; a model or runtime failure exits `1`. It never executes implementation hints or accesses external state.
+
+The outcome is `committed`, `expectation_failed` (the action committed but a
+scenario `expect` missed), `rejected` (a requires, effect overflow, invariant, or
+ensures failure; the whole transition is rolled back), or `invalid_scenario`
+(the givens could not establish a pre-state). For `rejected` and
+`invalid_scenario` the `changes` and `state` headers read `(attempted, not
+committed)` and a `committed state (rolled back to pre-state):` block (or
+`committed state: <none>`) follows, so a failed trace is never presented as an
+accepted post-state.

@@ -1285,7 +1285,15 @@ fn print_simulation(report: &SimulationReport) {
             if phase.passed { "PASS" } else { "FAIL" }
         );
     }
-    println!("changes:");
+    // A rejected or invalid run only has an attempted trace; label it so no
+    // reader mistakes it for an accepted post-state.
+    let trace_only = !report.action_committed();
+    let suffix = if trace_only {
+        " (attempted, not committed)"
+    } else {
+        ""
+    };
+    println!("changes{suffix}:");
     for change in &report.changes {
         let before = change
             .before
@@ -1293,10 +1301,22 @@ fn print_simulation(report: &SimulationReport) {
             .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
         println!("  {}: {before} -> {}", change.path, change.after);
     }
-    println!("state:");
+    println!("state{suffix}:");
     for (path, value) in &report.state {
         println!("  {path}: {value}");
     }
+    if trace_only {
+        match report.committed_state() {
+            Some(committed) => {
+                println!("committed state (rolled back to pre-state):");
+                for (path, value) in committed {
+                    println!("  {path}: {value}");
+                }
+            }
+            None => println!("committed state: <none>"),
+        }
+    }
+    println!("outcome: {}", report.outcome.as_str());
     println!(
         "result: {}",
         if report.succeeded() { "PASS" } else { "FAIL" }

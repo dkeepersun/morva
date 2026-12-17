@@ -171,6 +171,8 @@ implementation_hint {
 }
 ```
 
+`atomic`、`idempotent`、`timeout`、`retry` 是关键声明，`implementation_hint` 是提示类声明。`check --strict` / `simulate --strict` 会让未执行的关键声明失败（见 CLI 文档）。
+
 这些内容只以 `SoftBehavior { kind, span }` provenance 进入 AST；参数、路径和 block 正文仍被丢弃，不进入行为语义、静态证明或模拟。显式 analysis 和 CLI `check` 会为每个源码项报告一个 `MORVA5002` warning，span 只覆盖其 keyword，消息说明该项未被语义验证或模拟执行。旧 `check()` API、`parse`/`inspect`/`simulate` 输出和成功退出码不变；拼写错误或其他未知 action 项仍会失败。
 
 Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，其中再次出现白名单词不会产生额外 warning。每个 `implementation_hint` block（包括嵌套 block）是一个 item；block 闭合后同一逻辑行不得继续出现其他 action item，否则解析失败（`MORVA1018`）。
@@ -187,7 +189,15 @@ Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，
 
 模拟仅解释直接 entity 字段状态，值为 enum、Boolean 或 Integer。状态不跨 scenario 保存。所有读取都要求此前由 given 或 effect 初始化。
 
-Effects 按源码顺序生效，Integer `+=/-=` 使用 checked arithmetic。失败不回滚内存报告中的已发生变化，但不会提交到任何外部系统。
+Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使用 checked arithmetic。动作是原子的：只有 requires、effects、不变量和 ensures 全部通过才提交。
+
+报告区分三种状态：
+
+- **前态**（`initial`）：given 建立的状态。
+- **尝试状态**（`state` 与 `changes`）：运行停止时的试算结果，失败时只作诊断轨迹。
+- **已提交状态**（`committed_state()`）：成功时为后态；业务失败时等于前态；given 失败时不存在。后续步骤只能读取它，不能读取失败轨迹。
+
+结果分类（`outcome`）：`committed`；`rejected`（前置、溢出、不变量或后置失败，整体回滚）；`expectation_failed`（动作已提交，只是 scenario `expect` 未命中，属于测试断言失败而非业务失败）；`invalid_scenario`（given 无法建立前态）。所有结果都不写入外部系统。
 
 ## 9. 不受支持的语法/语义
 
