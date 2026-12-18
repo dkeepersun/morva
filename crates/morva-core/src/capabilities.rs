@@ -119,6 +119,11 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Advisory,
         ),
     ];
+    items.push(item(
+        "opaque rule (always reported; scenarios running it fail as not simulatable)",
+        SupportLevel::Parsed,
+        Criticality::Critical,
+    ));
     for kind in SoftBehaviorKind::ALL {
         items.push(item(
             match kind {

@@ -1327,14 +1327,21 @@ fn print_unmodeled_summary(notices: &[Notice]) {
         .iter()
         .filter_map(|notice| match &notice.kind {
             NoticeKind::CompatibilityContainer { kind, name } => Some((kind, name)),
-            NoticeKind::ActionSoftBehavior { .. } => None,
+            _ => None,
         })
         .collect();
     let behaviors: Vec<_> = notices
         .iter()
         .filter_map(|notice| match &notice.kind {
             NoticeKind::ActionSoftBehavior { action, behavior } => Some((action, behavior)),
-            NoticeKind::CompatibilityContainer { .. } => None,
+            _ => None,
+        })
+        .collect();
+    let opaque: Vec<_> = notices
+        .iter()
+        .filter_map(|notice| match &notice.kind {
+            NoticeKind::OpaqueRule { action, .. } => Some(action),
+            _ => None,
         })
         .collect();
     println!("unmodeled: {} item(s)", notices.len());
@@ -1345,6 +1352,12 @@ fn print_unmodeled_summary(notices: &[Notice]) {
     println!("  action soft behaviors: {}", behaviors.len());
     for (action, behavior) in behaviors {
         println!("    {action}: {}", behavior.as_str());
+    }
+    if !opaque.is_empty() {
+        println!("  opaque rules: {}", opaque.len());
+        for action in opaque {
+            println!("    {action}");
+        }
     }
 }
 

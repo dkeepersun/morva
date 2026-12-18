@@ -230,3 +230,60 @@ fn capabilities_distinguish_parsed_checked_and_executable_constructs() {
     ));
     assert!(json.contains("\"construct\": \"soft behavior 'retry'\""));
 }
+
+const OPAQUE: &str = "system Shop {
+entity Order {
+total: Integer
+tax: Integer
+}
+action ComputeTax(order: Order) {
+requires order.total > 0
+opaque \"tax table by jurisdiction\"
+}
+scenario Tax {
+given order.total = 10
+given order.tax = 0
+run ComputeTax(order)
+expect order.tax == 0
+}
+}
+";
+
+/// DKS-1309: an opaque rule warns in compatible `check`, fails `--strict`,
+/// is listed by `inspect`, and fails `simulate` in every mode.
+#[test]
+fn opaque_rules_are_visible_and_never_simulate_as_pass() {
+    let path = model("opaque", OPAQUE);
+    let file = path.to_str().expect("UTF-8 path");
+
+    let compatible = morva(&["check", file]);
+    assert_eq!(compatible.status.code(), Some(0));
+    assert!(text(&compatible.stderr).contains("warning[MORVA5003]"));
+
+    let strict = morva(&["check", "--strict", file]);
+    assert_eq!(strict.status.code(), Some(1));
+    assert!(text(&strict.stderr).contains("error[MORVA5003]"));
+
+    let inspect = morva(&["inspect", file]);
+    assert_eq!(inspect.status.code(), Some(0));
+    assert!(text(&inspect.stdout).contains("  opaque rules: 1\n    ComputeTax\n"));
+
+    let json = morva(&["inspect", "--format", "json", file]);
+    let stdout = text(&json.stdout);
+    assert!(stdout.contains("\"opaque_rule_count\": 1"));
+    assert!(stdout.contains("\"reason\": \"tax table by jurisdiction\""));
+
+    for args in [
+        vec!["simulate", file, "Tax"],
+        vec!["simulate", "--strict", file, "Tax"],
+    ] {
+        let output = morva(&args);
+        assert_ne!(output.status.code(), Some(0), "{args:?}");
+        assert!(output.stdout.is_empty() || !text(&output.stdout).contains("PASS"));
+        assert!(
+            text(&output.stderr).contains("error[MORVA4005]"),
+            "{args:?}"
+        );
+    }
+    fs::remove_file(path).ok();
+}

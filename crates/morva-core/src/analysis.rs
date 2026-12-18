@@ -10,6 +10,12 @@ pub enum NoticeKind {
         action: String,
         behavior: SoftBehaviorKind,
     },
+    /// An `opaque "reason"` rule: a business rule the model admits it does not
+    /// express (DKS-1309).
+    OpaqueRule {
+        action: String,
+        reason: String,
+    },
 }
 
 impl NoticeKind {
@@ -25,9 +31,11 @@ impl NoticeKind {
     /// and implementation hints carry no business rule, so both are advisory.
     /// The remaining soft behaviors state guarantees (atomicity, idempotency,
     /// timeouts, retries) that nothing enforces yet, so they are critical.
+    /// An opaque rule is a business rule outside the model, so it is critical.
     pub fn criticality(&self) -> Criticality {
         match self {
             Self::CompatibilityContainer { .. } => Criticality::Advisory,
+            Self::OpaqueRule { .. } => Criticality::Critical,
             Self::ActionSoftBehavior { behavior, .. } => {
                 if behavior.is_critical() {
                     Criticality::Critical
@@ -212,6 +220,20 @@ fn collect_notices(declarations: &[Declaration], notices: &mut Vec<Notice>) {
                     kind: NoticeKind::ActionSoftBehavior {
                         action: action.name.text.clone(),
                         behavior: behavior.kind,
+                    },
+                });
+            }
+            for rule in &action.opaque_rules {
+                notices.push(Notice {
+                    code: "MORVA5003",
+                    message: format!(
+                        "action '{}' contains an opaque rule that is not modeled and cannot be simulated: {:?}",
+                        action.name.text, rule.reason
+                    ),
+                    span: rule.span,
+                    kind: NoticeKind::OpaqueRule {
+                        action: action.name.text.clone(),
+                        reason: rule.reason.clone(),
                     },
                 });
             }

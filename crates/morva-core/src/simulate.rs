@@ -399,6 +399,22 @@ pub fn simulate_with_mode(
             }
         }
     }
+    // An opaque rule is never evaluated, so a PASS would be a false claim
+    // whatever the mode (DKS-1309).
+    for target in &targets {
+        for action in target.candidates() {
+            if let Some(rule) = action.opaque_rules.first() {
+                return Err(Diagnostic::new(
+                    "MORVA4005",
+                    format!(
+                        "action '{}' contains an opaque rule and cannot be simulated: {:?}",
+                        action.name.text, rule.reason
+                    ),
+                    rule.span,
+                ));
+            }
+        }
+    }
     // Every run argument names one entity instance for the whole scenario.
     let mut scenario_bindings: Vec<Binding<'_>> = Vec::new();
     for (run, target) in runs.iter().zip(&targets) {

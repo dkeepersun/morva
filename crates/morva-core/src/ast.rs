@@ -232,7 +232,27 @@ pub struct Action {
     /// `idempotency key p.a, p.b`: the executable idempotency key (DKS-1198).
     /// The older `idempotent by ...` stays a parsed, unexecuted soft behavior.
     pub idempotency: Option<Idempotency>,
+    /// `opaque "reason"` rules (DKS-1309): business rules the model admits it
+    /// does not express. They are never evaluated, are always reported, and
+    /// make every scenario that runs the action fail as not simulatable.
+    pub opaque_rules: Vec<OpaqueRule>,
     pub span: Span,
+}
+
+/// An explicitly acknowledged black box inside an action. The optional
+/// `{ ... }` payload after the reason is skipped like an implementation hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueRule {
+    /// The unescaped reason text.
+    pub reason: String,
+    /// From the `opaque` keyword through the reason literal.
+    pub span: Span,
+}
+
+impl RebaseSpans for OpaqueRule {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.span.rebase_spans(base)
+    }
 }
 
 /// An executable idempotency declaration. Within one scenario, a second run
@@ -271,6 +291,9 @@ impl RebaseSpans for Action {
         }
         for behavior in &mut self.soft_behaviors {
             behavior.rebase_spans(base)?;
+        }
+        for rule in &mut self.opaque_rules {
+            rule.rebase_spans(base)?;
         }
         Some(())
     }

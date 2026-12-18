@@ -303,6 +303,28 @@ implementation_hint {
 
 Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，其中再次出现白名单词不会产生额外 warning。每个 `implementation_hint` block（包括嵌套 block）是一个 item；block 闭合后同一逻辑行不得继续出现其他 action item，否则解析失败（`MORVA1018`）。
 
+### 不透明规则 opaque（DKS-1309）
+
+```morva
+action ComputeTax(order: Order) {
+  requires order.total > 0
+  ensures order.tax >= 0
+  opaque "税率按属地规则表计算，不在模型内求解" {
+    hint: tax_engine
+  }
+}
+```
+
+`opaque` 用来**显式承认**一条业务规则不在模型内表达（例如外部规则表、第三方引擎），而不是把它悄悄塞进 `policy` 或省略。语义（见[演进决策](language-evolution-policy.md)第 5.2 节）：
+
+- 后面必须跟一个非空字符串理由（否则 `MORVA1032`），可选的 `{ ... }` 正文与 `implementation_hint` 一样被跳过，不进入求值。
+- 包裹它的 `requires`/`ensures`/`invariant`/`effects` 照常检查。
+- `check` 对每条 opaque 报 `MORVA5003` warning（关键声明），`--strict` 下变为 error；`inspect` 在未建模摘要里单列 `opaque rules`，JSON 给出 `opaque_rule_count` 与每条的理由和位置。
+- 任何 run 到含 opaque 的 action（包括作为 dispatch 候选）的 scenario，在任何模式下都以 `MORVA4005` 失败，不会给出 PASS。不运行该 action 的 scenario 不受影响。
+- opaque 不是"还没实现的语法"的倾倒场：能用现有语法写出的规则不应写成 opaque。
+
+字符串理由支持任意 UTF-8 文本，转义只有 `\"`、`\\`、`\n`、`\t`（其他转义 `MORVA1031`），必须在同一行闭合（`MORVA1030`）。
+
 ## 7. 名称规则
 
 - 声明、字段、参数和 enum member 在各自检查范围内必须唯一。

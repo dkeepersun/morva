@@ -99,6 +99,10 @@ pub enum CoverageDetails {
         action: String,
         behavior: &'static str,
     },
+    OpaqueRule {
+        action: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +483,10 @@ fn coverage_details(kind: &NoticeKind) -> CoverageDetails {
                 behavior: behavior.as_str(),
             }
         }
+        NoticeKind::OpaqueRule { action, reason } => CoverageDetails::OpaqueRule {
+            action: action.clone(),
+            reason: reason.clone(),
+        },
     }
 }
 
@@ -2031,6 +2039,11 @@ fn details_members(details: &CoverageDetails) -> Vec<(&'static str, Json)> {
             ("kind", Json::string("action_soft_behavior")),
             ("action", Json::string(action)),
             ("behavior", Json::string(behavior)),
+        ],
+        CoverageDetails::OpaqueRule { action, reason } => vec![
+            ("kind", Json::string("opaque_rule")),
+            ("action", Json::string(action)),
+            ("reason", Json::string(reason)),
         ],
     }
 }

@@ -428,6 +428,21 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                 ),
             ),
             (
+                "opaque_rules",
+                Json::Array(
+                    action
+                        .opaque_rules
+                        .iter()
+                        .map(|rule| {
+                            Json::Object(vec![
+                                ("reason", Json::string(&rule.reason)),
+                                ("location", model.locate(rule.span)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
                 "clauses",
                 Json::Array(
                     action
@@ -704,6 +719,7 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
 pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     let mut unmodeled_containers = Vec::new();
     let mut unmodeled_behaviors = Vec::new();
+    let mut unmodeled_opaque = Vec::new();
     let mut diagnostics = Vec::new();
     let mut push_notice = |kind: &NoticeKind, name: &str, text: &str, span: Span| {
         let entry_location = source_location(name, text, span);
@@ -722,6 +738,11 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                     ("location", entry_location),
                 ]))
             }
+            NoticeKind::OpaqueRule { action, reason } => unmodeled_opaque.push(Json::Object(vec![
+                ("action", Json::string(action)),
+                ("reason", Json::string(reason)),
+                ("location", entry_location),
+            ])),
         }
     };
     match model {
@@ -851,6 +872,10 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                                 "soft_behavior_count",
                                 Json::UInt(action.soft_behaviors.len() as u64),
                             ),
+                            (
+                                "opaque_rule_count",
+                                Json::UInt(action.opaque_rules.len() as u64),
+                            ),
                         ])
                     })
                     .collect(),
@@ -885,13 +910,17 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     ]);
     let container_count = unmodeled_containers.len() as u64;
     let behavior_count = unmodeled_behaviors.len() as u64;
+    let opaque_count = unmodeled_opaque.len() as u64;
     let summary = Json::Object(vec![
         ("system", Json::string(system)),
         ("modeled", modeled),
         (
             "unmodeled",
             Json::Object(vec![
-                ("item_count", Json::UInt(container_count + behavior_count)),
+                (
+                    "item_count",
+                    Json::UInt(container_count + behavior_count + opaque_count),
+                ),
                 ("compatibility_container_count", Json::UInt(container_count)),
                 (
                     "compatibility_containers",
@@ -899,6 +928,8 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                 ),
                 ("action_soft_behavior_count", Json::UInt(behavior_count)),
                 ("action_soft_behaviors", Json::Array(unmodeled_behaviors)),
+                ("opaque_rule_count", Json::UInt(opaque_count)),
+                ("opaque_rules", Json::Array(unmodeled_opaque)),
             ]),
         ),
     ]);

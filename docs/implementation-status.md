@@ -25,6 +25,7 @@
 - 日期（DKS-1192）：`Date`、`date`/`add_days`/`days_between`，`business_date` 显式给出 UTC 偏移与日切。
 - 多步 scenario 与 dispatch（DKS-1195）：一个 scenario 可多次 `run`，每步可有 `expect`；`dispatch` 按已提交状态选择恰好一个可执行的处理 action。
 - 可执行幂等键（DKS-1198）：`idempotency key` 同参重放返回原结果、异参冲突被拒；旧 `idempotent` 仍是软行为。
+- `opaque "理由"`（DKS-1309）：显式承认模型外规则；`check` 报 `MORVA5003`（关键，`--strict` 下失败），`inspect` 单列，运行它的 scenario 一律以 `MORVA4005` 失败。
 - 财务示例与原生验证：`examples/settlement-fee`、`settlement-group`、`rolling-reserve`、`payin-refund`、`payout-replay`、`payout-compensation`、`idempotent-payin`，由对应 `crates/morva-core/tests/*.rs` 原生执行（DKS-1191/1193/1199）。
 - 自动化测试覆盖 core 语法、语义、模拟公开 API、runtime guard 与 CLI 进程级契约；当前总数以 `cargo test --workspace --locked` 的实际结果为准。
 - LF、CRLF、CR 统一作为单个逻辑换行；注释、parser 分隔、原源 byte span 与 CLI 混合换行行列保持一致。
@@ -85,6 +86,6 @@ checked-semantics v1（单文件切片）、read-only MCP server。
 
 ## 下一阶段候选（尚未批准实现）
 
-已立项：DKS-1309 `opaque` 逃生舱、DKS-1310 String 字面量、DKS-1311 run 传标量参数。其后候选：模块作用域与 import、机器协议覆盖 dispatch/多步、`lifecycle` 状态机。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
+已立项：DKS-1310 String 字面量、DKS-1311 run 传标量参数。其后候选：模块作用域与 import、机器协议覆盖 dispatch/多步、`lifecycle` 状态机。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
 
 任何候选进入开发前都需要：问题陈述、边界、I/O 矩阵、验收标准、测试计划和人工批准。

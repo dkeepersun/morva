@@ -240,6 +240,7 @@ impl Parser {
         let mut clauses = Vec::new();
         let mut soft_behaviors = Vec::new();
         let mut idempotency = None;
+        let mut opaque_rules = Vec::new();
         loop {
             self.newlines();
             if self.at_eof() {
@@ -270,6 +271,8 @@ impl Parser {
                     return Err(self.error("MORVA1028", "duplicate idempotency declaration"));
                 }
                 idempotency = Some(self.idempotency()?);
+            } else if self.at_identifier("opaque") {
+                opaque_rules.push(self.opaque_rule()?);
             } else if let Some(kind) = self.current_soft_behavior_kind() {
                 soft_behaviors.push(self.skip_soft_behavior_line(kind)?);
             } else {
@@ -282,6 +285,7 @@ impl Parser {
             clauses,
             soft_behaviors,
             idempotency,
+            opaque_rules,
             span: Span {
                 start: start.start,
                 end: self.previous().span.end,
@@ -831,6 +835,34 @@ impl Parser {
             segments.last().expect("path segment").span,
         );
         Ok(Path { segments, span })
+    }
+
+    /// `opaque "reason"`, optionally followed by a skipped `{ ... }` payload.
+    fn opaque_rule(&mut self) -> Result<OpaqueRule, Vec<Diagnostic>> {
+        let start = self.bump().span;
+        let TokenKind::String(reason) = self.current().kind.clone() else {
+            return Err(self.error("MORVA1032", "expected a string reason after opaque"));
+        };
+        let end = self.bump().span;
+        if reason.trim().is_empty() {
+            return Err(vec![Diagnostic::new(
+                "MORVA1032",
+                "opaque reason must not be empty",
+                end,
+            )]);
+        }
+        if self.at_symbol('{') {
+            self.bump();
+            self.skip_balanced_contents()?;
+        }
+        self.line_end("unexpected token after opaque rule")?;
+        Ok(OpaqueRule {
+            reason,
+            span: Span {
+                start: start.start,
+                end: end.end,
+            },
+        })
     }
 
     fn skip_implementation_hint(
