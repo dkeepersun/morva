@@ -437,8 +437,45 @@ impl RebaseSpans for ScenarioItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub action: Name,
-    pub arguments: Vec<Name>,
+    pub arguments: Vec<RunArgument>,
     pub span: Span,
+}
+
+/// One positional `run` argument (DKS-1311). An entity parameter takes an
+/// instance name. A scalar parameter takes a constant: an Integer, Decimal,
+/// Boolean or string literal, a negative constant, `date(...)`, or a bare
+/// enum member (parsed as [`RunArgument::Instance`] and resolved by the
+/// parameter's type).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunArgument {
+    Instance(Name),
+    Value(Expr),
+}
+
+impl RunArgument {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Instance(name) => name.span,
+            Self::Value(expression) => expression.span,
+        }
+    }
+
+    /// The instance name, when the argument is a bare identifier.
+    pub fn instance(&self) -> Option<&Name> {
+        match self {
+            Self::Instance(name) => Some(name),
+            Self::Value(_) => None,
+        }
+    }
+}
+
+impl RebaseSpans for RunArgument {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        match self {
+            Self::Instance(name) => name.rebase_spans(base),
+            Self::Value(expression) => expression.rebase_spans(base),
+        }
+    }
 }
 
 impl RebaseSpans for Run {

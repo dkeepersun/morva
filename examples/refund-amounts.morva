@@ -1,0 +1,50 @@
+// DKS-1311: run passes the refund amount directly. Each run is one refund
+// request; the cumulative refund may never exceed what was paid.
+system Payin {
+  enum Status {
+    Paid
+    PartlyRefunded
+    Refunded
+  }
+
+  entity Order {
+    paid: Money<PHP>
+    refunded: Money<PHP>
+    status: Status
+  }
+
+  action Refund(o: Order, amount: Money<PHP>, reason: String) {
+    requires amount > 0
+    requires o.refunded + amount <= o.paid
+    requires reason != ""
+    effects o.refunded += amount
+    effects o.status = PartlyRefunded
+    ensures o.refunded <= o.paid
+  }
+
+  action Close(o: Order, final: Status) {
+    requires o.refunded == o.paid
+    effects o.status = final
+  }
+
+  scenario ThreeRefunds {
+    given o.paid = 1000
+    given o.refunded = 0
+    given o.status = Paid
+    run Refund(o, 300, "damaged")
+    expect o.refunded == 300
+    run Refund(o, 200, "late")
+    run Refund(o, 500, "cancelled")
+    run Close(o, Refunded)
+    expect o.refunded == 1000
+    expect o.status == Refunded
+  }
+
+  scenario OverRefund {
+    given o.paid = 1000
+    given o.refunded = 900
+    given o.status = PartlyRefunded
+    run Refund(o, 200, "too much")
+    expect o.refunded == 900
+  }
+}

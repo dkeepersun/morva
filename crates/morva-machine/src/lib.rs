@@ -9,8 +9,8 @@ use morva_core::json::Json;
 use morva_core::{
     AnalysisFinding, Assignment, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
     Expr, ExprKind, Notice, NoticeKind, Path, Project, ProjectDiagnostic, ProjectFinding,
-    STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value, analyze,
-    simulate_with_mode,
+    RunArgument, STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value,
+    analyze, simulate_with_mode,
 };
 
 pub const MACHINE_PROTOCOL: &str = "morva.cli";
@@ -548,11 +548,15 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                                     Json::Array(
                                         run.arguments
                                             .iter()
-                                            .map(|argument| {
-                                                Json::Object(vec![
-                                                    ("name", Json::string(&argument.text)),
-                                                    ("location", model.locate(argument.span)),
-                                                ])
+                                            .map(|argument| match argument {
+                                                RunArgument::Instance(name) => Json::Object(vec![
+                                                    ("name", Json::string(&name.text)),
+                                                    ("location", model.locate(name.span)),
+                                                ]),
+                                                RunArgument::Value(value) => Json::Object(vec![
+                                                    ("value", ast_expression(value, model)),
+                                                    ("location", model.locate(value.span)),
+                                                ]),
                                             })
                                             .collect(),
                                     ),

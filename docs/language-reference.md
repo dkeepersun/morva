@@ -197,7 +197,31 @@ scenario Replay {
 
 run 实参只能绑定 entity，所以"每次金额不同的多次退款"写成多个请求 entity（`r1`、`r2`……），金额在 given 里给出，动作用请求上的 `booked` 标记保证同一请求只记一次。`examples/payin-refund.morva`（DKS-1191）用这种写法表达 PayHub 的代收部分退款：手续费在入账时按当时费率定下（快照，之后改费率不影响），每次退还 `prorate_trunc(手续费, 累计退款, 实收) − 已退`（累计法），几次退完与一次退完相同；对照 finance/v1 的半入口径（`prorate_half_up`）。重复退款、超出实收、已退手续费超过原手续费三条拒绝路径各有一个 scenario，`tests/refund.rs` 检查它们在哪一步被拒。
 
-限制：run 还不能直接传金额等值参数，请求个数要在 scenario 里事先声明。列表聚合见上文"列表"，幂等键见"可执行幂等键"。
+DKS-1311 之后，金额等标量可以直接作为 run 实参传入（见下文"标量 run 实参"），只有需要独立状态的请求才需要请求 entity。列表聚合见上文"列表"，幂等键见"可执行幂等键"。
+
+### 标量 run 实参（DKS-1311）
+
+```morva
+action Refund(o: Order, amount: Money<PHP>, reason: String) {
+  requires amount > 0
+  requires o.refunded + amount <= o.paid
+  effects o.refunded += amount
+}
+
+scenario ThreeRefunds {
+  given o.paid = 1000
+  given o.refunded = 0
+  run Refund(o, 300, "damaged")
+  run Refund(o, 200, "late")
+  expect o.refunded == 500
+}
+```
+
+- action 参数可以是 Integer、Decimal、`Money<CUR>`、Boolean、enum、Date、String 或 ID。run 时按位置给常量：Integer 常量（含负数与常量算术）、Decimal 字面量、`true`/`false`、enum 成员名、`date(y, m, d)`、字符串字面量，规则与 scenario `given` 相同（不合法报 `MORVA3012`）。
+- entity 参数仍只接受实例名；给 entity 参数传常量、或给标量参数传非 enum 成员的名字，报 `MORVA3019`。`List<...>` 参数不能作为 run 参数（`MORVA3009`）。
+- 标量参数在 action 内按参数名读取（`amount`），只读，不进入状态快照。
+- 可执行幂等键把标量实参算作请求指纹的一部分：同键同金额是重放，同键不同金额是冲突。
+- dispatch 参数仍只能是 entity；checked-semantics 协议 v1 不投影标量实参。示例：`examples/refund-amounts.morva`。
 
 ## 4. 表达式
 

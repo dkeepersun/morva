@@ -499,6 +499,51 @@ fn check_scenario_items(
         }
         let mut seen = HashSet::new();
         for (argument, parameter) in run.arguments.iter().zip(parameters) {
+            let resolved_parameter = resolve_type(&parameter.type_name, types);
+            let argument = match (argument, resolved_parameter) {
+                (RunArgument::Instance(argument), Some(ResolvedType::Entity(_))) => argument,
+                (RunArgument::Value(_), Some(ResolvedType::Entity(_))) => {
+                    diagnostics.push(Diagnostic::new(
+                        "MORVA3019",
+                        format!(
+                            "parameter '{}' has an entity type and takes an instance name",
+                            parameter.name.text
+                        ),
+                        argument.span(),
+                    ));
+                    continue;
+                }
+                (_, Some(ResolvedType::List(_)) | None) => {
+                    diagnostics.push(Diagnostic::new(
+                        "MORVA3009",
+                        format!(
+                            "action parameter '{}' must have an entity or scalar type for simulation",
+                            parameter.name.text
+                        ),
+                        run.span,
+                    ));
+                    continue;
+                }
+                (RunArgument::Instance(name), Some(ResolvedType::Enum(enumeration))) => {
+                    check_enum_member(name, enumeration, diagnostics);
+                    continue;
+                }
+                (RunArgument::Instance(name), Some(_)) => {
+                    diagnostics.push(Diagnostic::new(
+                        "MORVA3019",
+                        format!(
+                            "parameter '{}' has type {} and takes a constant value, not an instance name",
+                            parameter.name.text, parameter.type_name.text
+                        ),
+                        name.span,
+                    ));
+                    continue;
+                }
+                (RunArgument::Value(value), Some(_)) => {
+                    check_scenario_value(value, &parameter.type_name, types, diagnostics);
+                    continue;
+                }
+            };
             if !seen.insert(argument.text.as_str()) {
                 diagnostics.push(Diagnostic::new(
                     "MORVA3008",

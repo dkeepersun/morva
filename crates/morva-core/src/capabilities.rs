@@ -120,6 +120,11 @@ fn construct_support() -> Vec<ConstructSupport> {
         ),
     ];
     items.push(item(
+        "scalar run arguments (constants for Integer, Decimal, Money, Boolean, enum, Date, String, ID parameters)",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
+    items.push(item(
         "opaque rule (always reported; scenarios running it fail as not simulatable)",
         SupportLevel::Parsed,
         Criticality::Critical,
@@ -213,7 +218,6 @@ pub fn capabilities() -> CapabilityInventory {
             "checked-semantics protocol projection of dispatch and multi-run scenarios",
             "module scoping and qualified names",
             "state machine semantics for lifecycle",
-            "run arguments other than entity instances",
         ],
     }
 }

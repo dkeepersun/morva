@@ -27,6 +27,7 @@
 - 可执行幂等键（DKS-1198）：`idempotency key` 同参重放返回原结果、异参冲突被拒；旧 `idempotent` 仍是软行为。
 - `opaque "理由"`（DKS-1309）：显式承认模型外规则；`check` 报 `MORVA5003`（关键，`--strict` 下失败），`inspect` 单列，运行它的 scenario 一律以 `MORVA4005` 失败。
 - 字符串字面量（DKS-1310）：String/ID 字段可用 `==`、`!=`、`=` 与 scenario given/expect，模拟按精确文本执行，矛盾检查把字符串当精确事实；示例 `examples/merchant-authorize.morva`。
+- 标量 run 实参（DKS-1311）：action 可声明 Integer/Decimal/Money/Boolean/enum/Date/String/ID 参数，`run Refund(o, 300, "damaged")` 直接传常量；类型按 given 规则检查，幂等指纹包含标量实参；示例 `examples/refund-amounts.morva`。
 - 财务示例与原生验证：`examples/settlement-fee`、`settlement-group`、`rolling-reserve`、`payin-refund`、`payout-replay`、`payout-compensation`、`idempotent-payin`，由对应 `crates/morva-core/tests/*.rs` 原生执行（DKS-1191/1193/1199）。
 - 自动化测试覆盖 core 语法、语义、模拟公开 API、runtime guard 与 CLI 进程级契约；当前总数以 `cargo test --workspace --locked` 的实际结果为准。
 - LF、CRLF、CR 统一作为单个逻辑换行；注释、parser 分隔、原源 byte span 与 CLI 混合换行行列保持一致。
@@ -66,7 +67,7 @@
 - 多文件项目不递归、不支持 manifest/import/container reopening；目录发现仅限直接子级小写 `.morva` 普通文件。
 - 项目读取拒绝 symlink、目录外 canonical target 和发现后身份变化；Unix 以 device/inode 复核打开句柄。标准库无法跨平台提供原子 `nofollow`，非 Unix 身份校验较弱，且并发原地改写同一文件不承诺快照隔离。
 - 机器输出为 morva.cli/v1 envelope 与 checked-semantics v1 单文件切片；checked-semantics 的多文件生产、dispatch 与多步 scenario 投影、CLI 暴露与 JSONL/streaming 仍未实现。
-- run 实参只能绑定 entity，按次不同的金额要写成请求 entity。
+- 标量 run 实参只能是常量，dispatch 参数仍只能是 entity；checked-semantics 协议不投影标量实参。
 - 没有增量分析、formatter、Tree-sitter 或 LSP。
 
 ## 已批准并完成的规格
@@ -87,6 +88,6 @@ checked-semantics v1（单文件切片）、read-only MCP server。
 
 ## 下一阶段候选（尚未批准实现）
 
-已立项：DKS-1311 run 传标量参数。其后候选：模块作用域与 import、机器协议覆盖 dispatch/多步、`lifecycle` 状态机。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
+下一阶段候选：模块作用域与 import、机器协议覆盖 dispatch/多步、`lifecycle` 状态机。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
 
 任何候选进入开发前都需要：问题陈述、边界、I/O 矩阵、验收标准、测试计划和人工批准。

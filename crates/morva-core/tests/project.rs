@@ -1,6 +1,6 @@
 use morva_core::{
     Assignment, ClauseExpression, Declaration, Expr, ExprKind, Path, Project, ProjectFinding,
-    ScenarioItem, SimulationPhase, SoftBehaviorKind, Span, check, parse, simulate,
+    RunArgument, ScenarioItem, SimulationPhase, SoftBehaviorKind, Span, check, parse, simulate,
 };
 
 fn project() -> Project {
@@ -343,7 +343,7 @@ fn collect_declaration_spans(declaration: &Declaration, spans: &mut Vec<Span>) {
                     ScenarioItem::Given(assignment) => collect_assignment_spans(assignment, spans),
                     ScenarioItem::Run(run) => {
                         spans.extend([run.span, run.action.span]);
-                        spans.extend(run.arguments.iter().map(|argument| argument.span));
+                        spans.extend(run.arguments.iter().map(RunArgument::span));
                     }
                     ScenarioItem::Expect(expression) => collect_expr_spans(expression, spans),
                 }

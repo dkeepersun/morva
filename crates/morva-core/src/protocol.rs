@@ -870,6 +870,11 @@ impl<'a> Projector<'a> {
         let mut instances: HashMap<&'a str, &'a Entity> = HashMap::new();
         let mut arguments = Vec::new();
         for (argument, parameter) in run.arguments.iter().zip(&action.parameters) {
+            let RunArgument::Instance(argument) = argument else {
+                return Err(projection_error(
+                    "scalar run arguments are not projected by checked-semantics protocol v1",
+                ));
+            };
             let resolved = self.named_type(&parameter.type_name)?;
             let ResolvedType::Entity(entity) = resolved else {
                 return Err(projection_error(format!(

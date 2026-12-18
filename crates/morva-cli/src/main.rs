@@ -8,8 +8,8 @@ use morva_core::json::Json;
 use morva_core::{
     Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
     Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project,
-    ProjectDiagnostic, ProjectFinding, Scenario, ScenarioItem, SimulationReport, Span, analyze,
-    check, parse, simulate_with_mode,
+    ProjectDiagnostic, ProjectFinding, RunArgument, Scenario, ScenarioItem, SimulationReport, Span,
+    analyze, check, parse, simulate_with_mode,
 };
 use morva_machine::{MachineModel, NamedSource};
 
@@ -1064,7 +1064,10 @@ fn print_scenario(scenario: &Scenario, depth: usize) {
                 run.action.text,
                 run.arguments
                     .iter()
-                    .map(|item| item.text.as_str())
+                    .map(|item| match item {
+                        RunArgument::Instance(name) => name.text.clone(),
+                        RunArgument::Value(value) => format_expr(value),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),

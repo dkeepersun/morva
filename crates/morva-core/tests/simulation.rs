@@ -394,7 +394,10 @@ fn action_selection_and_binding_are_checked() {
     assert!(diagnostic_codes(duplicate).contains(&"MORVA3008"));
 
     let scalar = "system Test {\n  action A(x: Integer) {}\n  scenario Broken {\n    run A(value)\n    expect true\n  }\n}";
-    assert!(diagnostic_codes(scalar).contains(&"MORVA3009"));
+    assert!(diagnostic_codes(scalar).contains(&"MORVA3019"));
+
+    let list = "system Test {\n  entity Row { v: Integer }\n  entity Item { rows: List<Row> }\n  action A(x: List<Row>) {}\n  scenario Broken {\n    run A(value)\n    expect true\n  }\n}";
+    assert!(diagnostic_codes(list).contains(&"MORVA3009"));
 }
 
 #[test]

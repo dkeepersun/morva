@@ -427,7 +427,7 @@ impl Parser {
         self.newlines();
         if !self.at_symbol(')') {
             loop {
-                arguments.push(self.declared_name("expected a run argument name")?);
+                arguments.push(self.run_argument()?);
                 self.newlines();
                 if self.at_symbol(')') {
                     break;
@@ -444,6 +444,25 @@ impl Parser {
             arguments,
             span: Span::covering(start, end),
         })
+    }
+
+    /// A bare identifier (other than `true`/`false`) followed by `,` or `)` is
+    /// an instance name or enum member; anything else is a constant
+    /// expression for a scalar parameter.
+    fn run_argument(&mut self) -> Result<RunArgument, Vec<Diagnostic>> {
+        if let TokenKind::Identifier(name) = &self.current().kind
+            && name != "true"
+            && name != "false"
+            && !self.next_is_symbol('(')
+        {
+            return Ok(RunArgument::Instance(
+                self.declared_name("expected a run argument name")?,
+            ));
+        }
+        if self.at_symbol(',') || self.at_symbol(')') || self.at_newline() || self.at_eof() {
+            return Err(self.error("MORVA1020", "expected a run argument name or value"));
+        }
+        Ok(RunArgument::Value(self.additive()?))
     }
 
     fn clause(&mut self, kind: ClauseKind) -> Result<Clause, Vec<Diagnostic>> {
