@@ -22,6 +22,57 @@ system Settlement {
     effects o.platform = o.fee - o.first - o.second
     ensures o.platform >= 0
   }
+  // DKS-1193: audit a split someone else computed. Conservation alone is not
+  // enough: 81/119/200 adds up to the fee of 400 but breaks the 20%/30%
+  // floor rule, so the audit rejects it. The fee and shares are recomputed
+  // from the raw amount, never taken from the submitted values.
+  action Audit(o: Order) {
+    requires o.first + o.second + o.platform == o.fee
+    requires o.fee == div_half_up(min(o.amount, o.threshold) * o.low_bp + max(o.amount - o.threshold, 0) * o.high_bp, 10000)
+    requires o.first == div_floor(o.fee * o.first_bp, 10000)
+    requires o.second == div_floor(o.fee * o.second_bp, 10000)
+  }
+  scenario TierFee10025 {
+    given o.amount = 10025
+    given o.threshold = 10000
+    given o.low_bp = 300
+    given o.high_bp = 200
+    given o.first_bp = 2000
+    given o.second_bp = 3000
+    run Settle(o)
+    expect o.fee == 301
+    expect o.first == 60
+    expect o.second == 90
+    expect o.platform == 151
+  }
+  scenario AuditAccepts400 {
+    given o.amount = 15000
+    given o.threshold = 10000
+    given o.low_bp = 300
+    given o.high_bp = 200
+    given o.first_bp = 2000
+    given o.second_bp = 3000
+    given o.fee = 400
+    given o.first = 80
+    given o.second = 120
+    given o.platform = 200
+    run Audit(o)
+    expect o.platform == 200
+  }
+  scenario AuditRejects81And119 {
+    given o.amount = 15000
+    given o.threshold = 10000
+    given o.low_bp = 300
+    given o.high_bp = 200
+    given o.first_bp = 2000
+    given o.second_bp = 3000
+    given o.fee = 400
+    given o.first = 81
+    given o.second = 119
+    given o.platform = 200
+    run Audit(o)
+    expect o.platform == 200
+  }
   scenario TierFee15000 {
     given o.amount = 15000
     given o.threshold = 10000
