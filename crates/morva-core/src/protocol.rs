@@ -487,13 +487,26 @@ fn coverage_details(kind: &NoticeKind) -> CoverageDetails {
             action: action.clone(),
             reason: reason.clone(),
         },
+        NoticeKind::NonLinearArithmetic { .. } => {
+            unreachable!("only unmodeled notices are coverage details")
+        }
     }
 }
 
 fn analyzed_result(document: &Document) -> Result<ProtocolResult, ProtocolBuildError> {
     let report = analysis::analyze(document);
     let mut findings = Vec::new();
-    for (index, finding) in report.findings().iter().enumerate() {
+    // Non-linear arithmetic is modeled (protocol v1 rejects arithmetic during
+    // projection anyway), so only unmodeled notices are coverage findings.
+    let report_findings = report
+        .findings()
+        .into_iter()
+        .filter(|finding| match finding {
+            analysis::AnalysisFinding::Notice(notice) => notice.kind.is_unmodeled(),
+            analysis::AnalysisFinding::Error(_) => true,
+        })
+        .collect::<Vec<_>>();
+    for (index, finding) in report_findings.iter().enumerate() {
         findings.push(match finding {
             analysis::AnalysisFinding::Error(error) => Finding {
                 finding_id: format!("finding:{index}"),
@@ -518,6 +531,7 @@ fn analyzed_result(document: &Document) -> Result<ProtocolResult, ProtocolBuildE
     let unmodeled = report
         .notices
         .iter()
+        .filter(|notice| notice.kind.is_unmodeled())
         .map(|notice| UnmodeledItem {
             details: coverage_details(&notice.kind),
             location: source_location(notice.span),

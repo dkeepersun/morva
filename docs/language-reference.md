@@ -238,6 +238,7 @@ effects r.fee_refund = prorate_half_up(r.original_fee, r.prior_parts + r.part, r
 - 没有 `/` 运算符（`MORVA1027`）。除法只能用显式舍入函数：`div_floor`、`div_ceil`、`div_trunc`、`div_half_up`（四舍五入，平局远离零）、`div_half_even`（银行家舍入）。`prorate_<mode>(amount, part, whole)` 精确计算 `amount * part / whole` 后只舍入一次，适合按原单快照的比例退费。舍入发生在函数调用处，所以舍入时点在模型里可见。
 - 类型规则：同类型相加减；`Money * Integer` 得 Money（例如乘基点费率）；`Money * Money`、`Money * Decimal` 被拒绝；`div_*(Money, Integer)` 得 Money，`div_*(Money, Money)` 同币种得 Integer 比值，Decimal 参与的除法得 Integer（这是 Decimal 到 Integer 的唯一显式转换）；`min`/`max` 两侧同类型。
 - 不同币种之间的加减、比较、赋值、`min/max`、除法一律报 `MORVA2026`，没有隐式换汇。Integer 路径、Decimal 与 Money 之间不会隐式转换（`MORVA2014/2015/2016/2027`）；只有 Integer 常量（字面量及其 `-`、`+ - *` 组合）在另一侧确定类型时表示 Decimal 或该币种最小单位金额，例如 `o.amount >= 0`、`given o.amount = 15000`、`effects o.refund = -300`。
+- 「变量 × 变量」和变量除数（`div_*` 的除数、`prorate_*` 的 whole 是变量，或 amount 与 part 都是变量）是非线性算术：模拟时精确计算，但永不进入静态矛盾检查，`check` 对每处报 advisory `MORVA5004`（不阻断，`--strict` 也不阻断）。这是语言的永久边界（演进决策第 4.2 节）。
 - 字面量除数为 0 报 `MORVA2030`；运行时除数为 0 使动作被拒绝。未知函数 `MORVA2028`，参数个数错误 `MORVA2029`。
 - Decimal 字面量写作 `0.25`（最多 18 位小数）。scenario 可给 Decimal 字段赋 Decimal 字面量或 Integer 常量，给 Integer/Money 字段赋 Integer 常量（含负数）。
 

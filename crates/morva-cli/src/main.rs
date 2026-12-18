@@ -1324,6 +1324,19 @@ fn inspect_document(document: &Document, notices: &[Notice]) {
 }
 
 fn print_unmodeled_summary(notices: &[Notice]) {
+    let non_linear = notices
+        .iter()
+        .filter(|notice| !notice.kind.is_unmodeled())
+        .count();
+    if non_linear > 0 {
+        println!("non-linear arithmetic (simulated, not statically solved): {non_linear}");
+    }
+    let notices: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.kind.is_unmodeled())
+        .cloned()
+        .collect();
+    let notices = notices.as_slice();
     if notices.is_empty() {
         return;
     }
