@@ -229,13 +229,40 @@ pub struct Action {
     pub parameters: Vec<Parameter>,
     pub clauses: Vec<Clause>,
     pub soft_behaviors: Vec<SoftBehavior>,
+    /// `idempotency key p.a, p.b`: the executable idempotency key (DKS-1198).
+    /// The older `idempotent by ...` stays a parsed, unexecuted soft behavior.
+    pub idempotency: Option<Idempotency>,
     pub span: Span,
+}
+
+/// An executable idempotency declaration. Within one scenario, a second run
+/// of the same run target whose key values match an earlier committed run
+/// replays it (same parameters) or is rejected as a conflict (different
+/// parameters). Rejected runs are not remembered, and entries never expire
+/// inside a scenario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idempotency {
+    pub keys: Vec<Path>,
+    pub span: Span,
+}
+
+impl RebaseSpans for Idempotency {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.span.rebase_spans(base)?;
+        for key in &mut self.keys {
+            key.rebase_spans(base)?;
+        }
+        Some(())
+    }
 }
 
 impl RebaseSpans for Action {
     fn rebase_spans(&mut self, base: usize) -> Option<()> {
         self.name.rebase_spans(base)?;
         self.span.rebase_spans(base)?;
+        if let Some(idempotency) = &mut self.idempotency {
+            idempotency.rebase_spans(base)?;
+        }
         for parameter in &mut self.parameters {
             parameter.rebase_spans(base)?;
         }
@@ -539,6 +566,29 @@ impl RebaseSpans for Expr {
                 }
                 Some(())
             }
+            ExprKind::Aggregate {
+                binder,
+                source,
+                filters,
+                value,
+                ..
+            } => {
+                binder.rebase_spans(base)?;
+                source.rebase_spans(base)?;
+                for filter in filters {
+                    filter.rebase_spans(base)?;
+                }
+                if let Some(value) = value {
+                    value.rebase_spans(base)?;
+                }
+                Some(())
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    item.rebase_spans(base)?;
+                }
+                Some(())
+            }
             ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => Some(()),
         }
     }
@@ -575,6 +625,43 @@ pub enum ExprKind {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// `sum(x in source where p where q, x.field)` or
+    /// `count(x in source where p)` over a `List<Entity>` field (DKS-1190).
+    /// Every `where` must hold for a row to count. The summed value is a
+    /// numeric field of the row.
+    Aggregate {
+        function: AggregateFunction,
+        binder: Name,
+        source: Path,
+        filters: Vec<Expr>,
+        value: Option<Box<Expr>>,
+    },
+    /// `[a, b, c]`: the entity instances of a list, only as a scenario
+    /// `given` value.
+    List(Vec<Name>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateFunction {
+    Sum,
+    Count,
+}
+
+impl AggregateFunction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sum => "sum",
+            Self::Count => "count",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sum" => Some(Self::Sum),
+            "count" => Some(Self::Count),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,10 +748,21 @@ pub enum BuiltinFunction {
     Prorate(RoundingMode),
     Min,
     Max,
+    /// `date(year, month, day)`: a calendar `Date` (DKS-1192).
+    Date,
+    /// `add_days(date, days)`.
+    AddDays,
+    /// `days_between(from, to)`: `to - from` in days, as Integer.
+    DaysBetween,
+    /// `business_date(epoch_seconds, utc_offset_minutes, cutoff_minutes)`:
+    /// the business day an instant belongs to. Business day D starts at local
+    /// D 00:00 plus the cutoff (-120 = 22:00 the evening before, 0 =
+    /// midnight, 240 = 04:00).
+    BusinessDate,
 }
 
 impl BuiltinFunction {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 16] = [
         Self::Divide(RoundingMode::Floor),
         Self::Divide(RoundingMode::Ceil),
         Self::Divide(RoundingMode::Trunc),
@@ -677,6 +775,10 @@ impl BuiltinFunction {
         Self::Prorate(RoundingMode::HalfEven),
         Self::Min,
         Self::Max,
+        Self::Date,
+        Self::AddDays,
+        Self::DaysBetween,
+        Self::BusinessDate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -694,6 +796,10 @@ impl BuiltinFunction {
             Self::Prorate(HalfEven) => "prorate_half_even",
             Self::Min => "min",
             Self::Max => "max",
+            Self::Date => "date",
+            Self::AddDays => "add_days",
+            Self::DaysBetween => "days_between",
+            Self::BusinessDate => "business_date",
         }
     }
 
@@ -703,8 +809,8 @@ impl BuiltinFunction {
 
     pub fn arity(self) -> usize {
         match self {
-            Self::Prorate(_) => 3,
-            Self::Divide(_) | Self::Min | Self::Max => 2,
+            Self::Prorate(_) | Self::Date | Self::BusinessDate => 3,
+            Self::Divide(_) | Self::Min | Self::Max | Self::AddDays | Self::DaysBetween => 2,
         }
     }
 }

@@ -23,6 +23,14 @@ pub enum Value {
         type_name: String,
         member: String,
     },
+    /// Calendar day as days since 1970-01-01 (DKS-1192).
+    Date(i32),
+    /// The entity instances of a `List<element>` field, in given order
+    /// (DKS-1190). Row fields live in the state under `instance.field`.
+    List {
+        element: String,
+        items: Vec<String>,
+    },
 }
 
 impl fmt::Display for Value {
@@ -33,6 +41,11 @@ impl fmt::Display for Value {
             Self::Decimal { mantissa, scale } => crate::ast::format_scaled(*mantissa, *scale, f),
             Self::Money { currency, minor } => write!(f, "{minor} {currency}"),
             Self::Enum { member, .. } => f.write_str(member),
+            Self::Date(days) => {
+                let (year, month, day) = numeric::civil_from_days(*days);
+                write!(f, "{year:04}-{month:02}-{day:02}")
+            }
+            Self::List { items, .. } => write!(f, "[{}]", items.join(", ")),
         }
     }
 }
@@ -117,6 +130,47 @@ pub struct StepReport {
     pub state: BTreeMap<String, Value>,
     pub outcome: SimulationOutcome,
     pub failure: Option<SimulationFailure>,
+    /// Set when the run target declares `idempotency key` (DKS-1198).
+    pub idempotency: Option<IdempotencyResult>,
+}
+
+/// What an executable idempotency key did for one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyResult {
+    /// The key values, rendered in declaration order.
+    pub key: Vec<String>,
+    pub decision: IdempotencyDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdempotencyDecision {
+    /// First committed use of the key: the step ran and its result is kept.
+    First,
+    /// Same key, same parameters as committed step `first_step`: nothing
+    /// ran again and nothing changed.
+    Replayed { first_step: usize },
+    /// Same key, different parameters: the step was rejected.
+    Conflict { first_step: usize },
+    /// The step ran but was not committed, so the key stays unused.
+    NotRecorded,
+}
+
+impl IdempotencyDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::Replayed { .. } => "replayed",
+            Self::Conflict { .. } => "conflict",
+            Self::NotRecorded => "not_recorded",
+        }
+    }
+
+    pub fn first_step(self) -> Option<usize> {
+        match self {
+            Self::Replayed { first_step } | Self::Conflict { first_step } => Some(first_step),
+            Self::First | Self::NotRecorded => None,
+        }
+    }
 }
 
 impl StepReport {
@@ -364,6 +418,11 @@ pub fn simulate_with_mode(
             }
         }
     }
+    // Run arguments plus the row instances named by list givens.
+    let mut instances: Vec<(&str, &Entity)> = scenario_bindings
+        .iter()
+        .map(|binding| (binding.argument.text.as_str(), binding.entity))
+        .collect();
     let scenario_context = EvaluationContext::default();
     let mut report = SimulationReport {
         scenario: scenario.name.text.clone(),
@@ -377,6 +436,48 @@ pub fn simulate_with_mode(
         steps: Vec::new(),
     };
 
+    // List givens name row instances; bind them before any row field given.
+    loop {
+        let known = instances.len();
+        for item in &scenario.items {
+            let ScenarioItem::Given(assignment) = item else {
+                continue;
+            };
+            let ExprKind::List(items) = &assignment.value.kind else {
+                continue;
+            };
+            let Some(field) = scenario_field(&assignment.target, &instances) else {
+                continue;
+            };
+            let Some(element) = crate::semantic::list_element_text(&field.type_name.text)
+                .and_then(|name| model.entities.get(name))
+                .filter(|entities| entities.len() == 1)
+                .map(|entities| entities[0])
+            else {
+                continue;
+            };
+            for row in items {
+                match instances.iter().find(|(name, _)| *name == row.text) {
+                    Some((_, entity)) if !std::ptr::eq(*entity, element) => {
+                        return Ok(fail(
+                            report,
+                            SimulationPhase::Givens,
+                            format!(
+                                "instance '{}' is already a '{}', not a '{}'",
+                                row.text, entity.name.text, element.name.text
+                            ),
+                            row.span,
+                        ));
+                    }
+                    Some(_) => {}
+                    None => instances.push((row.text.as_str(), element)),
+                }
+            }
+        }
+        if instances.len() == known {
+            break;
+        }
+    }
     for item in &scenario.items {
         if let ScenarioItem::Given(assignment) = item {
             if assignment.operator != AssignmentOperator::Set {
@@ -387,7 +488,7 @@ pub fn simulate_with_mode(
                     assignment.span,
                 ));
             }
-            let Some(field) = scenario_field(&assignment.target, &scenario_bindings) else {
+            let Some(field) = scenario_field(&assignment.target, &instances) else {
                 return Ok(fail(
                     report,
                     SimulationPhase::Givens,
@@ -447,10 +548,19 @@ pub fn simulate_with_mode(
     }
 
     let mut committed = report.initial.clone();
+    let mut keys = IdempotencyStore::new();
     for (position, ((run, target), expects)) in
         runs.iter().zip(&targets).zip(&step_expects).enumerate()
     {
-        let step = run_step(position + 1, run, target, expects, committed, &model);
+        let step = idempotent_step(
+            position + 1,
+            run,
+            target,
+            expects,
+            committed,
+            &model,
+            &mut keys,
+        );
         report.changes.extend(step.changes.iter().cloned());
         report.state = step.state.clone();
         report.action = step
@@ -633,20 +743,7 @@ fn run_step<'a>(
     pre_state: BTreeMap<String, Value>,
     model: &Model<'a>,
 ) -> StepReport {
-    let mut step = StepReport {
-        index,
-        run: run.action.text.clone(),
-        action: match target {
-            Target::Action(action) => Some(action.name.text.clone()),
-            Target::Dispatch(..) => None,
-        },
-        phases: Vec::new(),
-        changes: Vec::new(),
-        initial: pre_state.clone(),
-        state: pre_state,
-        outcome: SimulationOutcome::Committed,
-        failure: None,
-    };
+    let mut step = empty_step(index, run, target, pre_state);
     let scenario_context = EvaluationContext::default();
     let entity_bindings = build_bindings(target.parameters(), run, model).expect("resolved");
     for binding in &entity_bindings {
@@ -800,6 +897,227 @@ fn run_step<'a>(
     step
 }
 
+/// Committed key uses within one scenario: (run target, key) to the
+/// parameter fingerprint and the 1-based step that first committed it.
+type IdempotencyStore =
+    BTreeMap<(String, Vec<String>), (Vec<(String, Option<Value>)>, usize, String)>;
+
+/// The action whose `idempotency key` governs a run target. Every dispatch
+/// handler declares the same key (MORVA3017), so the first one stands for all.
+fn idempotency_of<'a>(target: &Target<'a>) -> Option<(&'a Action, &'a Idempotency)> {
+    target
+        .candidates()
+        .into_iter()
+        .find_map(|action| action.idempotency.as_ref().map(|idem| (action, idem)))
+}
+
+/// Runs one step under the run target's idempotency key, if it has one.
+///
+/// The key is read from the committed pre-state. A key already committed in
+/// this scenario replays (same fingerprint: nothing runs, nothing changes) or
+/// conflicts (different fingerprint: rejected). See [`fingerprint`]. Only
+/// committed steps are remembered, and nothing expires. A rejected step ends
+/// the scenario, so its key is reported as `not_recorded`.
+fn idempotent_step<'a>(
+    index: usize,
+    run: &'a Run,
+    target: &Target<'a>,
+    expects: &[&Expr],
+    pre_state: BTreeMap<String, Value>,
+    model: &Model<'a>,
+    store: &mut IdempotencyStore,
+) -> StepReport {
+    let Some((declaring, idempotency)) = idempotency_of(target) else {
+        return run_step(index, run, target, expects, pre_state, model);
+    };
+    let bindings = build_bindings(&declaring.parameters, run, model).expect("resolved");
+    let context = action_context(&bindings);
+    let mut key = Vec::new();
+    for path in &idempotency.keys {
+        match evaluate_value(
+            &Expr {
+                kind: ExprKind::Path(path.clone()),
+                span: path.span,
+            },
+            None,
+            &context,
+            &pre_state,
+            model,
+        ) {
+            Ok(value) => key.push(format!("{value}")),
+            Err(error) => {
+                let mut step = empty_step(index, run, target, pre_state);
+                step.phases.push(PhaseResult {
+                    phase: SimulationPhase::InitialInvariants,
+                    passed: true,
+                });
+                return step_fail(step, SimulationPhase::Requires, error);
+            }
+        }
+    }
+    let owners = idempotency
+        .keys
+        .iter()
+        .filter_map(|key| {
+            declaring
+                .parameters
+                .iter()
+                .position(|parameter| parameter.name.text == key.segments[0].text)
+        })
+        .collect::<Vec<_>>();
+    let fingerprint = fingerprint(run, target, &owners, &pre_state, model);
+    let slot = (run.action.text.clone(), key.clone());
+    if let Some((first_print, first_step, first_action)) = store.get(&slot) {
+        let first_step = *first_step;
+        if *first_print == fingerprint {
+            let mut step = empty_step(index, run, target, pre_state);
+            step.action = Some(first_action.clone());
+            step.idempotency = Some(IdempotencyResult {
+                key,
+                decision: IdempotencyDecision::Replayed { first_step },
+            });
+            let scenario_context = EvaluationContext::default();
+            for expression in expects {
+                if let Err(error) = require_true(expression, &scenario_context, &step.state, model)
+                {
+                    return step_fail(step, SimulationPhase::Expects, error);
+                }
+            }
+            step_pass(&mut step, SimulationPhase::Expects);
+            return step;
+        }
+        let difference = first_print
+            .iter()
+            .zip(&fingerprint)
+            .find(|(left, right)| left != right)
+            .map(|((field, before), (_, now))| {
+                let show = |value: &Option<Value>| {
+                    value
+                        .as_ref()
+                        .map_or("unset".to_owned(), ToString::to_string)
+                };
+                format!("; {field} was {} and is now {}", show(before), show(now))
+            })
+            .unwrap_or_default();
+        let mut step = empty_step(index, run, target, pre_state);
+        step.phases.push(PhaseResult {
+            phase: SimulationPhase::InitialInvariants,
+            passed: true,
+        });
+        step.idempotency = Some(IdempotencyResult {
+            key: key.clone(),
+            decision: IdempotencyDecision::Conflict { first_step },
+        });
+        return step_fail(
+            step,
+            SimulationPhase::Requires,
+            RuntimeError {
+                message: format!(
+                    "idempotency conflict: key [{}] was committed at step {first_step} with different parameters{difference}",
+                    key.join(", ")
+                ),
+                span: idempotency.span,
+            },
+        );
+    }
+    let mut step = run_step(index, run, target, expects, pre_state, model);
+    let decision = if matches!(
+        step.outcome,
+        SimulationOutcome::Committed | SimulationOutcome::ExpectationFailed
+    ) {
+        store.insert(
+            slot,
+            (
+                fingerprint,
+                index,
+                step.action
+                    .clone()
+                    .unwrap_or_else(|| run.action.text.clone()),
+            ),
+        );
+        IdempotencyDecision::First
+    } else {
+        IdempotencyDecision::NotRecorded
+    };
+    step.idempotency = Some(IdempotencyResult { key, decision });
+    step
+}
+
+/// The request a key belongs to: every field of the arguments that hold a
+/// key path (`owners`, by parameter position), except fields the action
+/// writes itself.
+fn fingerprint(
+    run: &Run,
+    target: &Target<'_>,
+    owners: &[usize],
+    state: &BTreeMap<String, Value>,
+    model: &Model<'_>,
+) -> Vec<(String, Option<Value>)> {
+    let parameters = target.parameters();
+    let mut written = Vec::new();
+    for action in target.candidates() {
+        for assignment in action_effects(action) {
+            let segments = &assignment.target.segments;
+            if let Some(position) = action
+                .parameters
+                .iter()
+                .position(|parameter| parameter.name.text == segments[0].text)
+                && segments.len() == 2
+            {
+                written.push((position, segments[1].text.clone()));
+            }
+        }
+    }
+    let mut print = Vec::new();
+    for (position, (parameter, argument)) in parameters.iter().zip(&run.arguments).enumerate() {
+        if !owners.contains(&position) {
+            continue;
+        }
+        let Some(entity) = model
+            .entities
+            .get(parameter.type_name.text.as_str())
+            .and_then(|entities| entities.first())
+        else {
+            continue;
+        };
+        for field in &entity.fields {
+            if written.contains(&(position, field.name.text.clone())) {
+                continue;
+            }
+            print.push((
+                format!("{}.{}", parameter.name.text, field.name.text),
+                state
+                    .get(&format!("{}.{}", argument.text, field.name.text))
+                    .cloned(),
+            ));
+        }
+    }
+    print
+}
+
+fn empty_step(
+    index: usize,
+    run: &Run,
+    target: &Target<'_>,
+    pre_state: BTreeMap<String, Value>,
+) -> StepReport {
+    StepReport {
+        index,
+        run: run.action.text.clone(),
+        action: match target {
+            Target::Action(action) => Some(action.name.text.clone()),
+            Target::Dispatch(..) => None,
+        },
+        phases: Vec::new(),
+        changes: Vec::new(),
+        initial: pre_state.clone(),
+        state: pre_state,
+        outcome: SimulationOutcome::Committed,
+        failure: None,
+        idempotency: None,
+    }
+}
+
 fn step_pass(step: &mut StepReport, phase: SimulationPhase) {
     step.phases.push(PhaseResult {
         phase,
@@ -878,15 +1196,14 @@ fn build_bindings<'a>(
         .collect()
 }
 
-fn scenario_field<'a>(path: &Path, bindings: &'a [Binding<'a>]) -> Option<&'a Field> {
+fn scenario_field<'a>(path: &Path, instances: &[(&str, &'a Entity)]) -> Option<&'a Field> {
     if path.segments.len() != 2 {
         return None;
     }
-    let binding = bindings
+    let (_, entity) = instances
         .iter()
-        .find(|binding| binding.argument.text == path.segments[0].text)?;
-    let field = binding
-        .entity
+        .find(|(name, _)| *name == path.segments[0].text)?;
+    let field = entity
         .fields
         .iter()
         .find(|field| field.name.text == path.segments[1].text)?;
@@ -1038,6 +1355,39 @@ fn evaluate_value(
                 });
             }
             match builtin {
+                BuiltinFunction::Date => match values.as_slice() {
+                    [
+                        Value::Integer(year),
+                        Value::Integer(month),
+                        Value::Integer(day),
+                    ] => numeric::days_from_civil(*year, *month, *day)
+                        .map(Value::Date)
+                        .ok_or_else(|| {
+                            format!("{year:04}-{month:02}-{day:02} is not a calendar date")
+                        }),
+                    _ => Err("date expects three Integer values".to_owned()),
+                },
+                BuiltinFunction::AddDays => match values.as_slice() {
+                    [Value::Date(date), Value::Integer(days)] => i64::from(*date)
+                        .checked_add(*days)
+                        .ok_or_else(|| "date is outside years 1..=9999".to_owned())
+                        .and_then(numeric::checked_date),
+                    _ => Err("add_days expects a Date and an Integer".to_owned()),
+                },
+                BuiltinFunction::DaysBetween => match values.as_slice() {
+                    [Value::Date(from), Value::Date(to)] => {
+                        Ok(Value::Integer(i64::from(*to) - i64::from(*from)))
+                    }
+                    _ => Err("days_between expects two Date values".to_owned()),
+                },
+                BuiltinFunction::BusinessDate => match values.as_slice() {
+                    [
+                        Value::Integer(seconds),
+                        Value::Integer(offset),
+                        Value::Integer(cutoff),
+                    ] => business_date(*seconds, *offset, *cutoff),
+                    _ => Err("business_date expects three Integer values".to_owned()),
+                },
                 BuiltinFunction::Divide(mode) => {
                     numeric::divide_values(&values[0], &values[1], mode)
                 }
@@ -1056,6 +1406,48 @@ fn evaluate_value(
             ensure_literal_type(expected, &["Bool", "Boolean"], expression.span)?;
             Ok(Value::Boolean(*value))
         }
+        ExprKind::List(items) => {
+            let element = expected
+                .and_then(|name| crate::semantic::list_element_text(&name.text))
+                .ok_or_else(|| RuntimeError {
+                    message: "a list of instances needs a List field".to_owned(),
+                    span: expression.span,
+                })?;
+            let mut names: Vec<String> = Vec::new();
+            for item in items {
+                if names.contains(&item.text) {
+                    return Err(RuntimeError {
+                        message: format!(
+                            "instance '{}' appears twice in one list; give a second row its own instance",
+                            item.text
+                        ),
+                        span: item.span,
+                    });
+                }
+                names.push(item.text.clone());
+            }
+            Ok(Value::List {
+                element: element.to_owned(),
+                items: names,
+            })
+        }
+        ExprKind::Aggregate {
+            function,
+            binder,
+            source,
+            filters,
+            value,
+        } => evaluate_aggregate(
+            *function,
+            binder,
+            source,
+            filters,
+            value.as_deref(),
+            expression.span,
+            context,
+            state,
+            model,
+        ),
         ExprKind::Path(path) => evaluate_path(path, expected, context, state, model),
         ExprKind::Binary {
             left,
@@ -1094,6 +1486,104 @@ fn evaluate_value(
     }
 }
 
+/// The business day of `seconds` (UTC epoch seconds). Business day D starts
+/// at local D 00:00 plus `cutoff_minutes`: a cutoff of -120 starts it at
+/// 22:00 the evening before, 240 at 04:00 on D. So the instant is shifted to
+/// local time, back by the cutoff, and floored to a day.
+fn business_date(seconds: i64, offset_minutes: i64, cutoff_minutes: i64) -> Result<Value, String> {
+    if !(-18 * 60..=18 * 60).contains(&offset_minutes) {
+        return Err("UTC offset must be within -18:00..=+18:00".to_owned());
+    }
+    if !(-12 * 60..12 * 60).contains(&cutoff_minutes) {
+        return Err("day cutoff must be within -12:00..+12:00 of midnight".to_owned());
+    }
+    let shifted = seconds
+        .checked_add((offset_minutes - cutoff_minutes) * 60)
+        .ok_or_else(|| "instant is out of range".to_owned())?;
+    numeric::checked_date(shifted.div_euclid(86_400))
+}
+
+/// Sums or counts the rows of a list whose every filter holds.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_aggregate(
+    function: AggregateFunction,
+    binder: &Name,
+    source: &Path,
+    filters: &[Expr],
+    value: Option<&Expr>,
+    span: Span,
+    context: &EvaluationContext<'_>,
+    state: &BTreeMap<String, Value>,
+    model: &Model<'_>,
+) -> Result<Value, RuntimeError> {
+    let Value::List { element, items } = evaluate_path(source, None, context, state, model)? else {
+        return Err(RuntimeError {
+            message: format!("'{}' is not a list", source.display()),
+            span: source.span,
+        });
+    };
+    let mut total = match (function, value) {
+        (AggregateFunction::Count, _) => Value::Integer(0),
+        (AggregateFunction::Sum, Some(value)) => {
+            let ExprKind::Path(path) = &value.kind else {
+                unreachable!("checker requires a row field");
+            };
+            let field = model
+                .entities
+                .get(element.as_str())
+                .and_then(|entities| entities.first())
+                .and_then(|entity| {
+                    entity
+                        .fields
+                        .iter()
+                        .find(|field| field.name.text == path.segments[1].text)
+                })
+                .ok_or_else(|| RuntimeError {
+                    message: format!("unknown row field '{}'", path.display()),
+                    span: value.span,
+                })?;
+            coerce(Value::Integer(0), &field.type_name)
+        }
+        (AggregateFunction::Sum, None) => unreachable!("parser requires a summed value"),
+    };
+    for item in &items {
+        let mut row = EvaluationContext {
+            aliases: context.aliases.clone(),
+            entity_argument: context.entity_argument,
+            entity: context.entity,
+        };
+        row.aliases.insert(binder.text.as_str(), item.as_str());
+        let mut selected = true;
+        for filter in filters {
+            match evaluate_value(filter, None, &row, state, model)? {
+                Value::Boolean(true) => {}
+                Value::Boolean(false) => {
+                    selected = false;
+                    break;
+                }
+                _ => {
+                    return Err(RuntimeError {
+                        message: "where must evaluate to Boolean".to_owned(),
+                        span: filter.span,
+                    });
+                }
+            }
+        }
+        if !selected {
+            continue;
+        }
+        let addend = match value {
+            Some(value) => evaluate_value(value, None, &row, state, model)?,
+            None => Value::Integer(1),
+        };
+        total = numeric::add(&total, &addend, false).map_err(|message| RuntimeError {
+            message: format!("{} overflow: {message}", function.as_str()),
+            span,
+        })?;
+    }
+    Ok(total)
+}
+
 fn evaluate_binary(
     left: &Expr,
     operator: BinaryOperator,
@@ -1119,6 +1609,17 @@ fn evaluate_binary(
             evaluate_value(right, None, context, state, model)?,
         )
     };
+    if let (Value::Date(left), Value::Date(right)) = (&left, &right) {
+        let ordering = left.cmp(right);
+        return Ok(Value::Boolean(match operator {
+            BinaryOperator::Equal => ordering.is_eq(),
+            BinaryOperator::NotEqual => ordering.is_ne(),
+            BinaryOperator::Greater => ordering.is_gt(),
+            BinaryOperator::GreaterEqual => ordering.is_ge(),
+            BinaryOperator::Less => ordering.is_lt(),
+            BinaryOperator::LessEqual => ordering.is_le(),
+        }));
+    }
     if numeric::is_numeric(&left) && numeric::is_numeric(&right) {
         let ordering =
             numeric::compare(&left, &right).map_err(|message| RuntimeError { message, span })?;
@@ -1271,6 +1772,10 @@ fn ensure_value_type(
             .is_some_and(|expected| expected.as_str() == currency),
         Value::Enum { type_name, .. } => {
             type_name == &expected.text && model.enums.contains_key(expected.text.as_str())
+        }
+        Value::Date(_) => expected.text == "Date",
+        Value::List { element, .. } => {
+            crate::semantic::list_element_text(&expected.text) == Some(element.as_str())
         }
     };
     if matches {

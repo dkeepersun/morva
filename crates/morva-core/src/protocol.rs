@@ -571,15 +571,19 @@ impl<'a> Projector<'a> {
             // Unreachable in a successful projection: `named_type` rejects
             // Money before any reference is typed.
             ResolvedType::Money(_) => TypeRef::Builtin { name: "Money" },
+            ResolvedType::List(_) => TypeRef::Builtin { name: "List" },
         }
     }
 
     fn named_type(&self, name: &Name) -> Result<ResolvedType<'a>, ProtocolBuildError> {
         match semantic::resolve_type(name, &self.index) {
-            Some(ResolvedType::Money(_)) => Err(projection_error(format!(
-                "type '{}' is not projected by checked-semantics protocol v1",
-                name.text
-            ))),
+            Some(ResolvedType::Money(_) | ResolvedType::List(_))
+            | Some(ResolvedType::Builtin(semantic::BuiltinType::Date)) => {
+                Err(projection_error(format!(
+                    "type '{}' is not projected by checked-semantics protocol v1",
+                    name.text
+                )))
+            }
             Some(resolved) => Ok(resolved),
             None => Err(projection_error(format!("unresolved type '{}'", name.text))),
         }
@@ -1034,7 +1038,9 @@ impl<'a> Projector<'a> {
             ExprKind::Decimal(_)
             | ExprKind::Negate(_)
             | ExprKind::Arithmetic { .. }
-            | ExprKind::Call { .. } => Err(projection_error(
+            | ExprKind::Call { .. }
+            | ExprKind::Aggregate { .. }
+            | ExprKind::List(_) => Err(projection_error(
                 "decimal literals and arithmetic are not projected by checked-semantics protocol v1",
             )),
         }
@@ -1063,7 +1069,9 @@ impl<'a> Projector<'a> {
             ExprKind::Decimal(_)
             | ExprKind::Negate(_)
             | ExprKind::Arithmetic { .. }
-            | ExprKind::Call { .. } => OperandShape::Unbound,
+            | ExprKind::Call { .. }
+            | ExprKind::Aggregate { .. }
+            | ExprKind::List(_) => OperandShape::Unbound,
         }
     }
 

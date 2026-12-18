@@ -239,6 +239,7 @@ impl Parser {
         self.expect_block("expected action block")?;
         let mut clauses = Vec::new();
         let mut soft_behaviors = Vec::new();
+        let mut idempotency = None;
         loop {
             self.newlines();
             if self.at_eof() {
@@ -264,6 +265,11 @@ impl Parser {
             } else if self.at_identifier("implementation_hint") {
                 soft_behaviors
                     .push(self.skip_implementation_hint(SoftBehaviorKind::ImplementationHint)?);
+            } else if self.at_identifier("idempotency") && self.next_is_identifier("key") {
+                if idempotency.is_some() {
+                    return Err(self.error("MORVA1028", "duplicate idempotency declaration"));
+                }
+                idempotency = Some(self.idempotency()?);
             } else if let Some(kind) = self.current_soft_behavior_kind() {
                 soft_behaviors.push(self.skip_soft_behavior_line(kind)?);
             } else {
@@ -275,11 +281,31 @@ impl Parser {
             parameters,
             clauses,
             soft_behaviors,
+            idempotency,
             span: Span {
                 start: start.start,
                 end: self.previous().span.end,
             },
         }))
+    }
+
+    /// `idempotency key p.a, p.b` up to the end of the logical line.
+    fn idempotency(&mut self) -> Result<Idempotency, Vec<Diagnostic>> {
+        let start = self.bump().span;
+        self.bump(); // key
+        let mut keys = vec![self.path()?];
+        while self.at_symbol(',') {
+            self.bump();
+            keys.push(self.path()?);
+        }
+        let end = keys.last().expect("one key").span;
+        if !self.at_symbol('}') {
+            self.line_end("expected a new line after the idempotency key")?;
+        }
+        Ok(Idempotency {
+            keys,
+            span: Span::covering(start, end),
+        })
     }
 
     fn parameters(&mut self) -> Result<Vec<Parameter>, Vec<Diagnostic>> {
@@ -686,6 +712,38 @@ impl Parser {
                     span: token.span,
                 })
             }
+            TokenKind::Identifier(name)
+                if AggregateFunction::from_name(name).is_some()
+                    && self.next_is_symbol('(')
+                    && self.peek_is_identifier(3, "in") =>
+            {
+                self.aggregate()
+            }
+            TokenKind::Symbol('[') => {
+                self.bump();
+                let mut items = Vec::new();
+                self.newlines();
+                if !self.at_symbol(']') {
+                    loop {
+                        self.newlines();
+                        items.push(self.reference_name("expected an instance name in the list")?);
+                        self.newlines();
+                        if self.at_symbol(',') {
+                            self.bump();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if !self.at_symbol(']') {
+                    return Err(self.error("MORVA1026", "expected ']' to close the list"));
+                }
+                let closing = self.bump().span;
+                Ok(Expr {
+                    span: Span::covering(token.span, closing),
+                    kind: ExprKind::List(items),
+                })
+            }
             TokenKind::Identifier(_) if self.next_is_symbol('(') => {
                 let function = self.reference_name("expected a function name")?;
                 self.bump();
@@ -721,6 +779,45 @@ impl Parser {
             }
             _ => Err(self.error("MORVA1013", "expected an expression")),
         }
+    }
+
+    /// `sum(x in source where p ..., value)` or `count(x in source where p ...)`.
+    fn aggregate(&mut self) -> Result<Expr, Vec<Diagnostic>> {
+        let function_name = self.reference_name("expected an aggregate")?;
+        let function = AggregateFunction::from_name(&function_name.text).expect("checked");
+        self.bump(); // (
+        let binder = self.declared_name("expected a row name")?;
+        self.bump(); // in
+        let source = self.path()?;
+        let mut filters = Vec::new();
+        while self.at_identifier("where") {
+            self.bump();
+            filters.push(self.expression()?);
+        }
+        let value = match function {
+            AggregateFunction::Sum => {
+                if !self.at_symbol(',') {
+                    return Err(self.error("MORVA1029", "sum needs ', row.field' after the rows"));
+                }
+                self.bump();
+                Some(Box::new(self.additive()?))
+            }
+            AggregateFunction::Count => None,
+        };
+        if !self.at_symbol(')') {
+            return Err(self.error("MORVA1026", "expected ')' to close the aggregate"));
+        }
+        let closing = self.bump().span;
+        Ok(Expr {
+            span: Span::covering(function_name.span, closing),
+            kind: ExprKind::Aggregate {
+                function,
+                binder,
+                source,
+                filters,
+                value,
+            },
+        })
     }
 
     fn path(&mut self) -> Result<Path, Vec<Diagnostic>> {
@@ -887,6 +984,19 @@ impl Parser {
 
     fn type_name(&mut self, message: &str) -> Result<Name, Vec<Diagnostic>> {
         let name = self.reference_name(message)?;
+        if name.text == "List" && self.at_symbol('<') {
+            // `List<Entry>` is one type name; the checker resolves the entity.
+            self.bump();
+            let element = self.reference_name("expected an entity name in List<...>")?;
+            if !self.at_symbol('>') {
+                return Err(self.error("MORVA1020", "expected '>' after the List element type"));
+            }
+            let closing = self.bump().span;
+            return Ok(Name {
+                text: format!("List<{}>", element.text),
+                span: Span::covering(name.span, closing),
+            });
+        }
         if name.text != "Money" || !self.at_symbol('<') {
             return Ok(name);
         }
@@ -901,6 +1011,16 @@ impl Parser {
             text: format!("Money<{}>", currency.text),
             span: Span::covering(name.span, closing),
         })
+    }
+
+    fn next_is_identifier(&self, expected: &str) -> bool {
+        self.peek_is_identifier(1, expected)
+    }
+
+    fn peek_is_identifier(&self, offset: usize, expected: &str) -> bool {
+        self.tokens.get(self.cursor + offset).is_some_and(
+            |token| matches!(&token.kind, TokenKind::Identifier(value) if value == expected),
+        )
     }
 
     fn next_is_symbol(&self, expected: char) -> bool {

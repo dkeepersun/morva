@@ -31,6 +31,7 @@ struct ExecutableIndex<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinType {
     Boolean,
+    Date,
     Decimal,
     Id,
     Integer,
@@ -41,6 +42,7 @@ impl BuiltinType {
     pub(crate) fn display(self) -> &'static str {
         match self {
             Self::Boolean => "Boolean",
+            Self::Date => "Date",
             Self::Decimal => "Decimal",
             Self::Id => "ID",
             Self::Integer => "Integer",
@@ -56,6 +58,8 @@ pub(crate) enum ResolvedType<'a> {
     Enum(&'a Enum),
     /// Integer amount in the currency's minor unit, e.g. `Money<PHP>`.
     Money(Currency),
+    /// `List<Entity>`: rows read only through `sum` and `count` (DKS-1190).
+    List(&'a Entity),
 }
 
 /// An ISO 4217 style currency code: exactly three uppercase ASCII letters.
@@ -79,6 +83,11 @@ impl Currency {
 /// `Money<CUR>` type text to its currency code text, without validation.
 fn money_currency_text(name: &str) -> Option<&str> {
     name.strip_prefix("Money<")?.strip_suffix('>')
+}
+
+/// `List<E>` type text to its element type text.
+pub(crate) fn list_element_text(name: &str) -> Option<&str> {
+    name.strip_prefix("List<")?.strip_suffix('>')
 }
 
 pub(crate) fn money_currency(name: &str) -> Option<Currency> {
@@ -521,6 +530,7 @@ fn check_scenario_items(
     if !resolved {
         return;
     }
+    bind_list_rows(scenario, &mut arguments, types, diagnostics);
     let empty_fields = HashMap::new();
     for item in &scenario.items {
         match item {
@@ -610,6 +620,44 @@ fn check_dispatch(
             continue; // MORVA3001 already reports the ambiguity.
         }
         let action = actions[0];
+        let keys = |action: &Action| {
+            action.idempotency.as_ref().map(|idempotency| {
+                idempotency
+                    .keys
+                    .iter()
+                    .map(|key| {
+                        // Compare by parameter position, not parameter name.
+                        let position = action
+                            .parameters
+                            .iter()
+                            .position(|parameter| parameter.name.text == key.segments[0].text);
+                        (
+                            position,
+                            key.segments[1..]
+                                .iter()
+                                .map(|segment| segment.text.clone())
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        if let Some(first) = dispatch
+            .handlers
+            .first()
+            .and_then(|name| executables.actions.get(name.text.as_str()))
+            .filter(|actions| actions.len() == 1)
+            && keys(first[0]) != keys(action)
+        {
+            diagnostics.push(Diagnostic::new(
+                "MORVA3017",
+                format!(
+                    "handler '{}' must declare the same idempotency key as '{}', so a repeated event is recognized whatever the state",
+                    handler.text, first[0].name.text
+                ),
+                handler.span,
+            ));
+        }
         let matches = action.parameters.len() == dispatch.parameters.len()
             && action
                 .parameters
@@ -638,6 +686,79 @@ fn check_dispatch(
         }
     }
     diagnostics[first..].sort_by_key(|diagnostic| diagnostic.span.start);
+}
+
+/// `given b.rows = [r1, r2]` names row instances of the list's element
+/// entity. Their fields are then given like run-argument fields. An instance
+/// keeps one entity type for the whole scenario and appears once per list.
+fn bind_list_rows<'a>(
+    scenario: &'a Scenario,
+    arguments: &mut HashMap<&'a str, &'a Entity>,
+    types: &'a TypeIndex<'a>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut done = HashSet::new();
+    loop {
+        let known = arguments.len();
+        for (position, item) in scenario.items.iter().enumerate() {
+            let ScenarioItem::Given(assignment) = item else {
+                continue;
+            };
+            let ExprKind::List(items) = &assignment.value.kind else {
+                continue;
+            };
+            if done.contains(&position) || assignment.target.segments.len() != 2 {
+                continue;
+            }
+            let Some(owner) = arguments.get(assignment.target.segments[0].text.as_str()) else {
+                continue;
+            };
+            let Some(field) = owner
+                .fields
+                .iter()
+                .find(|field| field.name.text == assignment.target.segments[1].text)
+            else {
+                continue;
+            };
+            let Some(ResolvedType::List(element)) = resolve_type(&field.type_name, types) else {
+                continue;
+            };
+            done.insert(position);
+            let mut seen = HashSet::new();
+            for row in items {
+                if !seen.insert(row.text.as_str()) {
+                    diagnostics.push(Diagnostic::new(
+                        "MORVA3018",
+                        format!(
+                            "instance '{}' appears twice in one list; give a second row its own instance",
+                            row.text
+                        ),
+                        row.span,
+                    ));
+                    continue;
+                }
+                match arguments.get(row.text.as_str()) {
+                    Some(previous) if !std::ptr::eq(*previous, element) => {
+                        diagnostics.push(Diagnostic::new(
+                            "MORVA3016",
+                            format!(
+                                "instance '{}' is a '{}', not a '{}'",
+                                row.text, previous.name.text, element.name.text
+                            ),
+                            row.span,
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        arguments.insert(row.text.as_str(), element);
+                    }
+                }
+            }
+        }
+        if arguments.len() == known {
+            break;
+        }
+    }
 }
 
 fn check_given(
@@ -696,6 +817,33 @@ fn check_scenario_value(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match resolve_type(type_name, types) {
+        Some(ResolvedType::List(_)) => {
+            if !matches!(value.kind, ExprKind::List(_)) {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA3012",
+                    "a List field is given as a list of instances, for example [r1, r2]",
+                    value.span,
+                ));
+            }
+        }
+        Some(ResolvedType::Builtin(BuiltinType::Date)) => {
+            let constant_date = matches!(
+                &value.kind,
+                ExprKind::Call { function, arguments }
+                    if function.text == "date" && arguments.iter().all(is_integer_constant)
+            );
+            if !constant_date {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA3012",
+                    "a Date field is given as date(year, month, day) with Integer constants",
+                    value.span,
+                ));
+            } else {
+                let fields = HashMap::new();
+                let parameters = HashMap::new();
+                check_call_expression(value, &fields, &parameters, types, diagnostics);
+            }
+        }
         Some(ResolvedType::Enum(enumeration)) => {
             if let ExprKind::Path(path) = &value.kind
                 && path.segments.len() == 1
@@ -805,6 +953,31 @@ fn check_action(action: &Action, index: &TypeIndex<'_>, diagnostics: &mut Vec<Di
                         check_effect_target(&assignment.target, &parameters, index, diagnostics);
                     check_assignment_value(assignment, expected, &parameters, index, diagnostics);
                 }
+            }
+        }
+    }
+    if let Some(idempotency) = &action.idempotency {
+        for key in &idempotency.keys {
+            let resolved = if key.segments.len() < 2
+                || !parameters.contains_key(key.segments[0].text.as_str())
+            {
+                None
+            } else {
+                match resolve_path(key, &fields, &parameters, index, diagnostics) {
+                    Operand::Typed(resolved) => resolved,
+                    Operand::Unbound(_) => None,
+                }
+            };
+            let scalar = resolved.is_some_and(|resolved| is_scalar_or_enum(resolved));
+            if !scalar {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA2035",
+                    format!(
+                        "idempotency key '{}' must be a scalar or enum field of an action parameter",
+                        key.display()
+                    ),
+                    key.span,
+                ));
             }
         }
     }
@@ -1004,7 +1177,9 @@ fn evaluate_formula(
         | ExprKind::Path(_)
         | ExprKind::Negate(_)
         | ExprKind::Arithmetic { .. }
-        | ExprKind::Call { .. } => Tri::Unknown,
+        | ExprKind::Call { .. }
+        | ExprKind::Aggregate { .. }
+        | ExprKind::List(_) => Tri::Unknown,
         ExprKind::Not(operand) => {
             match evaluate_formula(operand, facts, parameters, index, used_paths) {
                 Tri::True => Tri::False,
@@ -1092,7 +1267,9 @@ fn literal_fact(
         | ExprKind::Or { .. }
         | ExprKind::Negate(_)
         | ExprKind::Arithmetic { .. }
-        | ExprKind::Call { .. } => None,
+        | ExprKind::Call { .. }
+        | ExprKind::Aggregate { .. }
+        | ExprKind::List(_) => None,
     }
 }
 
@@ -1170,7 +1347,9 @@ fn plain_literal(expression: &Expr) -> Option<LiteralFactValue> {
         | ExprKind::Or { .. }
         | ExprKind::Negate(_)
         | ExprKind::Arithmetic { .. }
-        | ExprKind::Call { .. } => None,
+        | ExprKind::Call { .. }
+        | ExprKind::Aggregate { .. }
+        | ExprKind::List(_) => None,
     }
 }
 
@@ -1201,6 +1380,27 @@ fn evaluate_literal_comparison(
 
 fn check_type_name(name: &Name, index: &TypeIndex<'_>, diagnostics: &mut Vec<Diagnostic>) {
     if resolve_builtin(&name.text).is_some() {
+        return;
+    }
+    if let Some(element) = list_element_text(&name.text) {
+        let element_name = Name {
+            text: element.to_owned(),
+            span: name.span,
+        };
+        let before = diagnostics.len();
+        check_type_name(&element_name, index, diagnostics);
+        if diagnostics.len() == before
+            && !matches!(
+                resolve_type(&element_name, index),
+                Some(ResolvedType::Entity(_))
+            )
+        {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2031",
+                format!("List element type '{element}' must be an entity"),
+                name.span,
+            ));
+        }
         return;
     }
     if let Some(code) = money_currency_text(&name.text) {
@@ -1247,6 +1447,13 @@ pub(crate) fn resolve_type<'a>(name: &Name, index: &TypeIndex<'a>) -> Option<Res
     if money_currency_text(&name.text).is_some() {
         return money_currency(&name.text).map(ResolvedType::Money);
     }
+    if let Some(element) = list_element_text(&name.text) {
+        let candidates = index.declarations.get(element)?;
+        return match candidates.as_slice() {
+            [TypeDeclaration::Entity(entity)] => Some(ResolvedType::List(entity)),
+            _ => None,
+        };
+    }
     let candidates = index.declarations.get(name.text.as_str())?;
     if candidates.len() != 1 {
         return None;
@@ -1257,7 +1464,8 @@ pub(crate) fn resolve_type<'a>(name: &Name, index: &TypeIndex<'a>) -> Option<Res
     })
 }
 
-pub(crate) const BUILTIN_TYPE_NAMES: &[&str] = &["Boolean", "Decimal", "ID", "Integer", "String"];
+pub(crate) const BUILTIN_TYPE_NAMES: &[&str] =
+    &["Boolean", "Date", "Decimal", "ID", "Integer", "String"];
 
 pub(crate) const BUILTIN_TYPE_ALIASES: &[(&str, &str)] =
     &[("Bool", "Boolean"), ("Id", "ID"), ("Int", "Integer")];
@@ -1265,6 +1473,7 @@ pub(crate) const BUILTIN_TYPE_ALIASES: &[(&str, &str)] =
 fn resolve_builtin(name: &str) -> Option<BuiltinType> {
     match name {
         "Bool" | "Boolean" => Some(BuiltinType::Boolean),
+        "Date" => Some(BuiltinType::Date),
         "Decimal" => Some(BuiltinType::Decimal),
         "ID" | "Id" => Some(BuiltinType::Id),
         "Int" | "Integer" => Some(BuiltinType::Integer),
@@ -1371,7 +1580,7 @@ fn check_binary_types(
         diagnostics.push(Diagnostic::new(
             "MORVA2015",
             format!(
-                "operator '{}' requires Integer, Decimal, or same-currency Money operands, found {} and {}",
+                "operator '{}' requires Integer, Decimal, Date, or same-currency Money operands, found {} and {}",
                 binary_operator_display(operator),
                 type_display(left),
                 type_display(right)
@@ -1389,7 +1598,7 @@ fn ordered_types_are_compatible(
     let same_numeric_type = left == right
         && matches!(
             left,
-            ResolvedType::Builtin(BuiltinType::Integer | BuiltinType::Decimal)
+            ResolvedType::Builtin(BuiltinType::Integer | BuiltinType::Decimal | BuiltinType::Date)
                 | ResolvedType::Money(_)
         );
     if same_numeric_type {
@@ -1664,18 +1873,127 @@ fn resolve_operand<'a, 'b>(
         ExprKind::Call {
             function,
             arguments,
-        } => Operand::Typed(
-            check_call(
-                function,
-                arguments,
+        } => Operand::Typed(check_call(
+            function,
+            arguments,
+            expression.span,
+            fields,
+            parameters,
+            index,
+            diagnostics,
+        )),
+        ExprKind::Aggregate {
+            function,
+            binder,
+            source,
+            filters,
+            value,
+        } => Operand::Typed(check_aggregate(
+            *function,
+            binder,
+            source,
+            filters,
+            value.as_deref(),
+            fields,
+            parameters,
+            index,
+            diagnostics,
+        )),
+        ExprKind::List(_) => {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2032",
+                "a list of instances is only allowed as a scenario given value",
                 expression.span,
-                fields,
-                parameters,
-                index,
-                diagnostics,
-            )
-            .map(Numeric::resolved),
-        ),
+            ));
+            Operand::Typed(None)
+        }
+    }
+}
+
+/// `sum(x in rows where p, x.field)` and `count(x in rows where p)`.
+///
+/// `rows` must be a `List<Entity>` path. Inside the aggregate `x` names one
+/// row; every `where` is a Boolean predicate. `sum` adds a numeric field of
+/// the row, so an empty list sums to zero of that field's type and mixed
+/// currencies are a type error, not a runtime surprise.
+#[allow(clippy::too_many_arguments)]
+fn check_aggregate<'a>(
+    function: AggregateFunction,
+    binder: &Name,
+    source: &Path,
+    filters: &[Expr],
+    value: Option<&Expr>,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &'a TypeIndex<'a>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ResolvedType<'a>> {
+    let element = match resolve_path(source, fields, parameters, index, diagnostics) {
+        Operand::Typed(Some(ResolvedType::List(entity))) => entity,
+        Operand::Typed(None) => return None,
+        Operand::Unbound(name) => {
+            unknown_reference(name, diagnostics);
+            return None;
+        }
+        Operand::Typed(Some(other)) => {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2033",
+                format!(
+                    "'{}' aggregates a List, found {}",
+                    function.as_str(),
+                    type_display(other)
+                ),
+                source.span,
+            ));
+            return None;
+        }
+    };
+    if parameters.contains_key(binder.text.as_str()) || fields.contains_key(binder.text.as_str()) {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2033",
+            format!("row name '{}' shadows an existing name", binder.text),
+            binder.span,
+        ));
+        return None;
+    }
+    let row = Parameter {
+        name: binder.clone(),
+        type_name: element.name.clone(),
+        span: binder.span,
+    };
+    let mut scope = parameters.clone();
+    scope.insert(binder.text.as_str(), &row);
+    for filter in filters {
+        check_predicate(filter, fields, &scope, index, diagnostics);
+    }
+    match function {
+        AggregateFunction::Count => Some(ResolvedType::Builtin(BuiltinType::Integer)),
+        AggregateFunction::Sum => {
+            let value = value.expect("parser requires a summed value");
+            let ExprKind::Path(path) = &value.kind else {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA2033",
+                    format!(
+                        "sum adds a field of '{}', for example {}.amount",
+                        binder.text, binder.text
+                    ),
+                    value.span,
+                ));
+                return None;
+            };
+            if path.segments.len() != 2 || path.segments[0].text != binder.text {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA2033",
+                    format!(
+                        "sum adds a field of '{}', for example {}.amount",
+                        binder.text, binder.text
+                    ),
+                    value.span,
+                ));
+                return None;
+            }
+            numeric_operand(value, "sum", fields, &scope, index, diagnostics).map(Numeric::resolved)
+        }
     }
 }
 
@@ -1819,15 +2137,15 @@ fn combine_product(
     }
 }
 
-fn check_call(
+fn check_call<'a>(
     function: &Name,
     arguments: &[Expr],
     span: Span,
     fields: &HashMap<&str, &Field>,
     parameters: &HashMap<&str, &Parameter>,
-    index: &TypeIndex<'_>,
+    index: &'a TypeIndex<'a>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Numeric> {
+) -> Option<ResolvedType<'a>> {
     let Some(builtin) = BuiltinFunction::from_name(&function.text) else {
         diagnostics.push(Diagnostic::new(
             "MORVA2028",
@@ -1853,6 +2171,116 @@ fn check_call(
         ));
         return None;
     }
+    if matches!(
+        builtin,
+        BuiltinFunction::Date
+            | BuiltinFunction::AddDays
+            | BuiltinFunction::DaysBetween
+            | BuiltinFunction::BusinessDate
+    ) {
+        return check_date_call(builtin, arguments, fields, parameters, index, diagnostics);
+    }
+    check_numeric_call(
+        builtin,
+        arguments,
+        span,
+        fields,
+        parameters,
+        index,
+        diagnostics,
+    )
+    .map(Numeric::resolved)
+}
+
+/// Calendar functions (DKS-1192). A `Date` is a calendar day with no time
+/// zone; `business_date` is the only way from an instant (Integer epoch
+/// seconds) to a day, and it names the UTC offset and the day cutoff.
+fn check_call_expression(
+    expression: &Expr,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let _ = resolve_operand(expression, fields, parameters, index, diagnostics);
+}
+
+fn check_date_call<'a>(
+    builtin: BuiltinFunction,
+    arguments: &[Expr],
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &'a TypeIndex<'a>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ResolvedType<'a>> {
+    let date = ResolvedType::Builtin(BuiltinType::Date);
+    let integer = ResolvedType::Builtin(BuiltinType::Integer);
+    let expected: &[ResolvedType<'_>] = match builtin {
+        BuiltinFunction::Date | BuiltinFunction::BusinessDate => &[integer, integer, integer],
+        BuiltinFunction::AddDays => &[date, integer],
+        BuiltinFunction::DaysBetween => &[date, date],
+        _ => unreachable!("date functions only"),
+    };
+    let mut valid = true;
+    for (argument, want) in arguments.iter().zip(expected) {
+        let actual = match resolve_operand(argument, fields, parameters, index, diagnostics) {
+            Operand::Typed(Some(actual)) => actual,
+            Operand::Typed(None) => {
+                valid = false;
+                continue;
+            }
+            Operand::Unbound(name) => {
+                unknown_reference(name, diagnostics);
+                valid = false;
+                continue;
+            }
+        };
+        if actual != *want {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2027",
+                format!(
+                    "'{}' expects {} here, found {}",
+                    builtin.as_str(),
+                    type_display(*want),
+                    type_display(actual)
+                ),
+                argument.span,
+            ));
+            valid = false;
+        }
+    }
+    if builtin == BuiltinFunction::Date
+        && valid
+        && let [year, month, day] = arguments
+        && let (Some(year), Some(month), Some(day)) = (
+            integer_constant_value(year),
+            integer_constant_value(month),
+            integer_constant_value(day),
+        )
+        && crate::numeric::days_from_civil(year, month, day).is_none()
+    {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2034",
+            format!("{year:04}-{month:02}-{day:02} is not a calendar date"),
+            arguments[0].span,
+        ));
+        return None;
+    }
+    valid.then_some(match builtin {
+        BuiltinFunction::DaysBetween => integer,
+        _ => date,
+    })
+}
+
+fn check_numeric_call(
+    builtin: BuiltinFunction,
+    arguments: &[Expr],
+    span: Span,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Numeric> {
     let name = builtin.as_str();
     let types = arguments
         .iter()
@@ -1939,6 +2367,10 @@ fn check_call(
                 }
             }
         }
+        BuiltinFunction::Date
+        | BuiltinFunction::AddDays
+        | BuiltinFunction::DaysBetween
+        | BuiltinFunction::BusinessDate => unreachable!("handled by check_date_call"),
     }
 }
 
@@ -1952,6 +2384,7 @@ fn type_display(resolved: ResolvedType<'_>) -> String {
         ResolvedType::Entity(entity) => entity.name.text.clone(),
         ResolvedType::Enum(enumeration) => enumeration.name.text.clone(),
         ResolvedType::Money(currency) => format!("Money<{}>", currency.as_str()),
+        ResolvedType::List(entity) => format!("List<{}>", entity.name.text),
     }
 }
 

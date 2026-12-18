@@ -1208,6 +1208,36 @@ fn format_expr(expression: &Expr) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        ExprKind::Aggregate {
+            function,
+            binder,
+            source,
+            filters,
+            value,
+        } => {
+            let mut text = format!(
+                "{}({} in {}",
+                function.as_str(),
+                binder.text,
+                source.display()
+            );
+            for filter in filters {
+                text.push_str(&format!(" where {}", format_expr(filter)));
+            }
+            if let Some(value) = value {
+                text.push_str(&format!(", {}", format_expr(value)));
+            }
+            text.push(')');
+            text
+        }
+        ExprKind::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -1384,7 +1414,20 @@ fn print_simulation(report: &SimulationReport) {
                 Some(action) => action.clone(),
                 None => format!("{} -> <none>", step.run),
             };
-            println!("  {}. {action}: {}", step.index, step.outcome.as_str());
+            match &step.idempotency {
+                Some(result) => println!(
+                    "  {}. {action}: {} (idempotency [{}]: {}{})",
+                    step.index,
+                    step.outcome.as_str(),
+                    result.key.join(", "),
+                    result.decision.as_str(),
+                    result
+                        .decision
+                        .first_step()
+                        .map_or_else(String::new, |first| format!(" of step {first}"))
+                ),
+                None => println!("  {}. {action}: {}", step.index, step.outcome.as_str()),
+            }
             for change in &step.changes {
                 print_change("     ", change);
             }

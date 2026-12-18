@@ -384,6 +384,23 @@ fn collect_expr_spans(expression: &Expr, spans: &mut Vec<Span>) {
                 collect_expr_spans(argument, spans);
             }
         }
+        ExprKind::Aggregate {
+            binder,
+            source,
+            filters,
+            value,
+            ..
+        } => {
+            spans.push(binder.span);
+            collect_path_spans(source, spans);
+            for filter in filters {
+                collect_expr_spans(filter, spans);
+            }
+            if let Some(value) = value {
+                collect_expr_spans(value, spans);
+            }
+        }
+        ExprKind::List(items) => spans.extend(items.iter().map(|item| item.span)),
         ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => {}
     }
 }
