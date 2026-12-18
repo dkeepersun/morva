@@ -124,6 +124,15 @@ impl Numeric {
 /// `+ - *`. Such constants may stand for a Decimal or a Money amount (in minor
 /// units) where the other side fixes that type; nothing else converts
 /// implicitly.
+pub(crate) fn is_string_literal(expression: &Expr) -> bool {
+    matches!(expression.kind, ExprKind::String(_))
+}
+
+/// A string literal stands for an ID where the other side is an ID.
+fn is_id_string_literal(expected: ResolvedType<'_>, expression: &Expr) -> bool {
+    expected == ResolvedType::Builtin(BuiltinType::Id) && is_string_literal(expression)
+}
+
 pub(crate) fn is_integer_constant(expression: &Expr) -> bool {
     integer_constant_value(expression).is_some()
 }
@@ -858,6 +867,11 @@ fn check_scenario_value(
                 unsupported_scenario_value(value, diagnostics);
             }
         }
+        Some(ResolvedType::Builtin(BuiltinType::String | BuiltinType::Id)) => {
+            if !is_string_literal(value) {
+                unsupported_scenario_value(value, diagnostics);
+            }
+        }
         Some(ResolvedType::Builtin(BuiltinType::Integer) | ResolvedType::Money(_)) => {
             if !is_integer_constant(value) {
                 unsupported_scenario_value(value, diagnostics);
@@ -880,7 +894,7 @@ fn check_scenario_value(
 fn unsupported_scenario_value(value: &Expr, diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.push(Diagnostic::new(
         "MORVA3012",
-        "scenario values are limited to enum members, Boolean, Integer and Money constants, and Decimal literals",
+        "scenario values are limited to enum members, Boolean, Integer and Money constants, Decimal and string literals",
         value.span,
     ));
 }
@@ -991,6 +1005,7 @@ fn check_action(action: &Action, index: &TypeIndex<'_>, diagnostics: &mut Vec<Di
 enum LiteralFactValue {
     Boolean(bool),
     Integer(i64),
+    String(String),
     Enum { declaration: usize, member: String },
 }
 
@@ -1174,6 +1189,7 @@ fn evaluate_formula(
         ExprKind::Boolean(false) => Tri::False,
         ExprKind::Integer(_)
         | ExprKind::Decimal(_)
+        | ExprKind::String(_)
         | ExprKind::Path(_)
         | ExprKind::Negate(_)
         | ExprKind::Arithmetic { .. }
@@ -1262,6 +1278,7 @@ fn literal_fact(
         }
         ExprKind::Integer(_)
         | ExprKind::Decimal(_)
+        | ExprKind::String(_)
         | ExprKind::Path(_)
         | ExprKind::Not(_)
         | ExprKind::Or { .. }
@@ -1319,6 +1336,9 @@ fn contextual_literal(
             ExprKind::Integer(value),
             ResolvedType::Builtin(BuiltinType::Integer | BuiltinType::Decimal),
         ) => Some(LiteralFactValue::Integer(*value)),
+        (ExprKind::String(value), ResolvedType::Builtin(BuiltinType::String | BuiltinType::Id)) => {
+            Some(LiteralFactValue::String(value.clone()))
+        }
         (ExprKind::Path(path), ResolvedType::Enum(enumeration))
             if path.segments.len() == 1
                 && !parameters.contains_key(path.segments[0].text.as_str())
@@ -1337,9 +1357,10 @@ fn contextual_literal(
 }
 
 fn plain_literal(expression: &Expr) -> Option<LiteralFactValue> {
-    match expression.kind {
-        ExprKind::Boolean(value) => Some(LiteralFactValue::Boolean(value)),
-        ExprKind::Integer(value) => Some(LiteralFactValue::Integer(value)),
+    match &expression.kind {
+        ExprKind::Boolean(value) => Some(LiteralFactValue::Boolean(*value)),
+        ExprKind::Integer(value) => Some(LiteralFactValue::Integer(*value)),
+        ExprKind::String(value) => Some(LiteralFactValue::String(value.clone())),
         ExprKind::Decimal(_)
         | ExprKind::Path(_)
         | ExprKind::Binary { .. }
@@ -1360,6 +1381,11 @@ fn evaluate_literal_comparison(
 ) -> Option<bool> {
     match (left, right) {
         (LiteralFactValue::Boolean(left), LiteralFactValue::Boolean(right)) => match operator {
+            BinaryOperator::Equal => Some(left == right),
+            BinaryOperator::NotEqual => Some(left != right),
+            _ => None,
+        },
+        (LiteralFactValue::String(left), LiteralFactValue::String(right)) => match operator {
             BinaryOperator::Equal => Some(left == right),
             BinaryOperator::NotEqual => Some(left != right),
             _ => None,
@@ -1627,6 +1653,12 @@ fn has_decimal_integer_constant(
         )
     };
     match (left, right) {
+        (ResolvedType::Builtin(BuiltinType::Id), ResolvedType::Builtin(BuiltinType::String)) => {
+            is_string_literal(right_expression)
+        }
+        (ResolvedType::Builtin(BuiltinType::String), ResolvedType::Builtin(BuiltinType::Id)) => {
+            is_string_literal(left_expression)
+        }
         (target, ResolvedType::Builtin(BuiltinType::Integer)) if widens(target) => {
             is_integer_constant(right_expression)
         }
@@ -1807,6 +1839,8 @@ fn check_set_compatibility(
             ResolvedType::Builtin(BuiltinType::Integer)
         )
     ) && is_integer_constant(expression);
+    let decimal_integer_constant =
+        decimal_integer_constant || is_id_string_literal(expected, expression);
     if !decimal_integer_constant && (!is_scalar_or_enum(expected) || expected != actual) {
         diagnostics.push(Diagnostic::new(
             "MORVA2016",
@@ -1831,6 +1865,7 @@ fn resolve_operand<'a, 'b>(
         ExprKind::Integer(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Integer))),
         ExprKind::Boolean(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Boolean))),
         ExprKind::Decimal(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::Decimal))),
+        ExprKind::String(_) => Operand::Typed(Some(ResolvedType::Builtin(BuiltinType::String))),
         ExprKind::Path(path) => resolve_path(path, fields, parameters, index, diagnostics),
         ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. } => Operand::Typed(None),
         ExprKind::Negate(operand) => Operand::Typed(

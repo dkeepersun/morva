@@ -325,6 +325,7 @@ fn collect_declaration_spans(declaration: &Declaration, spans: &mut Vec<Span>) {
                 }
             }
             spans.extend(item.soft_behaviors.iter().map(|behavior| behavior.span));
+            spans.extend(item.opaque_rules.iter().map(|rule| rule.span));
         }
         Declaration::Dispatch(item) => {
             for parameter in &item.parameters {
@@ -401,7 +402,10 @@ fn collect_expr_spans(expression: &Expr, spans: &mut Vec<Span>) {
             }
         }
         ExprKind::List(items) => spans.extend(items.iter().map(|item| item.span)),
-        ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => {}
+        ExprKind::Integer(_)
+        | ExprKind::Decimal(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::String(_) => {}
     }
 }
 

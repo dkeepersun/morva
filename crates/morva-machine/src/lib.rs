@@ -637,6 +637,11 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
             ("right", ast_expression(right, model)),
             ("location", model.locate(expression.span)),
         ]),
+        ExprKind::String(text) => Json::Object(vec![
+            ("kind", Json::string("string")),
+            ("value", Json::string(text)),
+            ("location", model.locate(expression.span)),
+        ]),
         ExprKind::Decimal(literal) => Json::Object(vec![
             ("kind", Json::string("decimal")),
             ("value", Json::string(&literal.to_string())),
@@ -1159,6 +1164,10 @@ fn value_json(value: &Value) -> Json {
             ("type", Json::string("enum")),
             ("enum", Json::string(type_name)),
             ("member", Json::string(member)),
+        ]),
+        Value::String(text) => Json::Object(vec![
+            ("type", Json::string("string")),
+            ("value", Json::string(text)),
         ]),
         Value::Date(_) => Json::Object(vec![
             ("type", Json::string("date")),

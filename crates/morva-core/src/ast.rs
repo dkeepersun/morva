@@ -612,7 +612,10 @@ impl RebaseSpans for Expr {
                 }
                 Some(())
             }
-            ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => Some(()),
+            ExprKind::Integer(_)
+            | ExprKind::Decimal(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::String(_) => Some(()),
         }
     }
 }
@@ -623,6 +626,9 @@ pub enum ExprKind {
     /// An exact decimal literal such as `0.25`: `mantissa / 10^scale`.
     Decimal(DecimalLiteral),
     Boolean(bool),
+    /// A string literal (DKS-1310): the unescaped text. It is a String value,
+    /// or an ID value where the other side of `==`, `!=`, or `=` is an ID.
+    String(String),
     Path(Path),
     /// Arithmetic negation `-operand`.
     Negate(Box<Expr>),

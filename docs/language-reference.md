@@ -238,9 +238,24 @@ left <= right
 left || right
 ```
 
-比较的两个操作数可以是字面量、路径或算术表达式。以 `(` 开头的谓词默认是谓词分组；若右括号后紧跟算术或比较运算符（如 `(a + b) * c > 0`），该分组按算术操作数解析。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、字符串字面量、除内建函数外的调用表达式或集合；不要根据未来预期自行扩展 grammar。
+比较的两个操作数可以是字面量、路径或算术表达式。以 `(` 开头的谓词默认是谓词分组；若右括号后紧跟算术或比较运算符（如 `(a + b) * c > 0`），该分组按算术操作数解析。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、除内建函数外的调用表达式或集合；不要根据未来预期自行扩展 grammar。
 
 谓词必须产生 Boolean，`!` 的操作数与 `||` 的两侧同样必须各自产生 Boolean（否则 `MORVA2013`）；即使左侧是常量 `true`，右侧仍会被完整静态检查。模拟时 `||` 从左到右确定短路求值：左侧为 `true` 时不读取右侧运行时状态，左侧为 `false` 时右侧未初始化读取按原契约失败并指向真正被求值的右侧路径。`==/!=` 要求两侧是同一 canonical 标量或同一 enum；`<`、`<=`、`>`、`>=` 只接受 Integer、Decimal 或同币种 Money。非负 Integer 字面量在明确的 Decimal 比较或赋值上下文中是精确 Decimal 常量，例如 `balance >= 0` 和 `effects account.balance = 0` 合法；Integer 路径与 Decimal 路径之间没有隐式转换。Entity 只能作为字段路径中间类型，不能整体比较或赋值。
+
+### 字符串（DKS-1310）
+
+```morva
+requires r.role == "admin" || r.merchant == r.owner
+requires r.channel != "blocked"
+effects r.reason = "granted"
+```
+
+- 字符串字面量写在双引号内、必须同一行闭合（`MORVA1030`），内容可以是任意 UTF-8；转义只有 `\"`、`\\`、`\n`、`\t`（其他 `MORVA1031`）。
+- 类型为 `String`；在另一侧是 `ID` 的 `==`、`!=` 或 `=` 中，字面量表示该 ID。`String` 路径与 `ID` 路径之间不互通（`MORVA2014`）。
+- 只支持 `==`、`!=` 与 `=` 赋值；大小比较报 `MORVA2015`，`+=`/`-=` 报 `MORVA2017`，与 Integer 等其他类型比较报 `MORVA2014`。没有拼接、子串或大小写函数。
+- scenario 中 String/ID 字段用字符串字面量给值（`given r.role = "admin"`），`expect` 可以直接比较。模拟按精确文本比较。
+- 明显矛盾检查把字符串当作精确事实，例如同一路径先后要求 `== "a"` 与 `== "b"` 报 `MORVA2018`。
+- 示例：`examples/merchant-authorize.morva`。
 
 ### 明显矛盾检查
 
@@ -351,7 +366,7 @@ Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使�
 
 ## 9. 不受支持的语法/语义
 
-当前不支持 String/ID 字面量、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
+当前不支持字符串的大小比较与拼接等操作、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
 
 ## 10. 稳定性说明
 

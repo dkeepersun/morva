@@ -25,6 +25,8 @@ pub enum Value {
     },
     /// Calendar day as days since 1970-01-01 (DKS-1192).
     Date(i32),
+    /// Text of a String or ID field (DKS-1310). Only `==` and `!=` apply.
+    String(String),
     /// The entity instances of a `List<element>` field, in given order
     /// (DKS-1190). Row fields live in the state under `instance.field`.
     List {
@@ -46,6 +48,7 @@ impl fmt::Display for Value {
                 write!(f, "{year:04}-{month:02}-{day:02}")
             }
             Self::List { items, .. } => write!(f, "[{}]", items.join(", ")),
+            Self::String(text) => write!(f, "{text:?}"),
         }
     }
 }
@@ -1315,6 +1318,10 @@ fn evaluate_value(
             ensure_literal_type(expected, &["Int", "Integer"], expression.span)?;
             Ok(Value::Integer(*value))
         }
+        ExprKind::String(text) => {
+            ensure_literal_type(expected, &["String", "ID", "Id"], expression.span)?;
+            Ok(Value::String(text.clone()))
+        }
         ExprKind::Decimal(literal) => {
             ensure_literal_type(expected, &["Decimal"], expression.span)?;
             Ok(Value::Decimal {
@@ -1761,7 +1768,9 @@ fn state_key(path: &Path, context: &EvaluationContext<'_>) -> Option<String> {
 
 fn same_value_type(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Boolean(_), Value::Boolean(_)) | (Value::Integer(_), Value::Integer(_)) => true,
+        (Value::Boolean(_), Value::Boolean(_))
+        | (Value::Integer(_), Value::Integer(_))
+        | (Value::String(_), Value::String(_)) => true,
         (
             Value::Enum {
                 type_name: left, ..
@@ -1790,6 +1799,7 @@ fn ensure_value_type(
             type_name == &expected.text && model.enums.contains_key(expected.text.as_str())
         }
         Value::Date(_) => expected.text == "Date",
+        Value::String(_) => matches!(expected.text.as_str(), "String" | "ID" | "Id"),
         Value::List { element, .. } => {
             crate::semantic::list_element_text(&expected.text) == Some(element.as_str())
         }

@@ -38,7 +38,7 @@ cross the frozen non-linear red line in the evolution policy; awaiting a human d
 ## Next (Linear tickets)
 
 - [x] DKS-1309 `opaque` escape hatch, honestly unsimulatable
-- [ ] DKS-1310 String literals with equality
+- [x] DKS-1310 String literals with equality
 - [ ] DKS-1311 scalar run arguments
 
 ## After the core is stable

@@ -1159,6 +1159,7 @@ fn format_expr(expression: &Expr) -> String {
             format!("{} || {}", format_expr(left), format_expr(right))
         }
         ExprKind::Decimal(literal) => literal.to_string(),
+        ExprKind::String(text) => format!("{text:?}"),
         ExprKind::Negate(operand) => {
             if matches!(operand.kind, ExprKind::Arithmetic { .. }) {
                 format!("-({})", format_expr(operand))

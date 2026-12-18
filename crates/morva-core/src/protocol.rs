@@ -1051,6 +1051,9 @@ impl<'a> Projector<'a> {
             | ExprKind::List(_) => Err(projection_error(
                 "decimal literals and arithmetic are not projected by checked-semantics protocol v1",
             )),
+            ExprKind::String(_) => Err(projection_error(
+                "string literals are not projected by checked-semantics protocol v1",
+            )),
         }
     }
 
@@ -1075,6 +1078,7 @@ impl<'a> Projector<'a> {
                 OperandShape::Typed(ResolvedType::Builtin(semantic::BuiltinType::Boolean))
             }
             ExprKind::Decimal(_)
+            | ExprKind::String(_)
             | ExprKind::Negate(_)
             | ExprKind::Arithmetic { .. }
             | ExprKind::Call { .. }

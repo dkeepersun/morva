@@ -112,7 +112,11 @@ fn rational(value: &Value) -> Option<(i128, u32, Option<&str>)> {
         Value::Integer(value) => Some((i128::from(*value), 0, None)),
         Value::Decimal { mantissa, scale } => Some((*mantissa, *scale, None)),
         Value::Money { currency, minor } => Some((i128::from(*minor), 0, Some(currency))),
-        Value::Boolean(_) | Value::Enum { .. } | Value::Date(_) | Value::List { .. } => None,
+        Value::Boolean(_)
+        | Value::Enum { .. }
+        | Value::Date(_)
+        | Value::String(_)
+        | Value::List { .. } => None,
     }
 }
 
@@ -224,9 +228,11 @@ pub(crate) fn negate(value: &Value) -> Result<Value, String> {
             currency: currency.clone(),
             minor: minor.checked_neg().ok_or_else(overflow)?,
         }),
-        Value::Boolean(_) | Value::Enum { .. } | Value::Date(_) | Value::List { .. } => {
-            Err(not_numeric())
-        }
+        Value::Boolean(_)
+        | Value::Enum { .. }
+        | Value::Date(_)
+        | Value::String(_)
+        | Value::List { .. } => Err(not_numeric()),
     }
 }
 

@@ -702,6 +702,13 @@ impl Parser {
                     span: token.span,
                 })
             }
+            TokenKind::String(text) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::String(text.clone()),
+                    span: token.span,
+                })
+            }
             TokenKind::Decimal(text) => {
                 let literal = parse_decimal(text).ok_or_else(|| {
                     vec![Diagnostic::new(
