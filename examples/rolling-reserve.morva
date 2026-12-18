@@ -1,0 +1,85 @@
+// FIN-RESERVE-01 (DKS-1192): a rolling reserve. Each lot is frozen on a
+// business day and becomes releasable `hold_days` later (inclusive). A lot
+// released earlier stays released. Release is cumulative, PayHub style:
+// each run releases what is due minus what was already released, so running
+// it again on the same day releases nothing more.
+system Reserve {
+  entity Lot {
+    frozen_on: Date
+    amount: Money<PHP>
+    released: Boolean
+  }
+  entity Account {
+    lots: List<Lot>
+    hold_days: Integer
+    released_total: Money<PHP>
+    released_now: Money<PHP>
+  }
+  // A release request for one business day. Requests carry the day because
+  // a run cannot take a value argument.
+  entity Tick {
+    on: Date
+  }
+  action Release(a: Account, t: Tick) {
+    requires a.hold_days >= 0
+    effects {
+      a.released_now = sum(l in a.lots where !l.released where add_days(l.frozen_on, a.hold_days) <= t.on, l.amount) - a.released_total
+      a.released_total += a.released_now
+    }
+    ensures a.released_now >= 0
+    ensures a.released_total <= sum(l in a.lots where !l.released, l.amount)
+  }
+  // Business day of an instant: UTC+8, day cutoff 00:00.
+  entity Clock {
+    at: Integer
+    day: Date
+  }
+  action Stamp(c: Clock) {
+    effects c.day = business_date(c.at, 480, 0)
+  }
+
+  scenario Day6 {
+    given a.lots = [l0, l2, lr]
+    given l0.frozen_on = date(2026, 1, 1)
+    given l0.amount = 70
+    given l0.released = false
+    given l2.frozen_on = date(2026, 1, 3)
+    given l2.amount = 30
+    given l2.released = false
+    given lr.frozen_on = date(2026, 1, 1)
+    given lr.amount = 9
+    given lr.released = true
+    given a.hold_days = 7
+    given a.released_total = 0
+    given t6.on = date(2026, 1, 7)
+    run Release(a, t6)
+    expect a.released_now == 0
+  }
+  scenario Sequence {
+    given a.lots = [l0, l2, lr]
+    given l0.frozen_on = date(2026, 1, 1)
+    given l0.amount = 70
+    given l0.released = false
+    given l2.frozen_on = date(2026, 1, 3)
+    given l2.amount = 30
+    given l2.released = false
+    given lr.frozen_on = date(2026, 1, 1)
+    given lr.amount = 9
+    given lr.released = true
+    given a.hold_days = 7
+    given a.released_total = 0
+    given t6.on = date(2026, 1, 7)
+    given t7.on = date(2026, 1, 8)
+    given t9.on = date(2026, 1, 10)
+    given t9again.on = date(2026, 1, 10)
+    run Release(a, t6)
+    expect a.released_now == 0
+    run Release(a, t7)
+    expect a.released_now == 70
+    run Release(a, t9)
+    expect a.released_now == 30
+    run Release(a, t9again)
+    expect a.released_now == 0
+    expect a.released_total == 100
+  }
+}
