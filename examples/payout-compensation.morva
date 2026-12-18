@@ -1,0 +1,300 @@
+// DKS-1199: an outbound payout of 33 that may be interrupted. Funds stay
+// frozen (held) until authoritative evidence settles the attempt: success
+// pays, failure releases. A plain failure hint is not evidence. Evidence
+// that contradicts a settled attempt moves it to review, and review blocks
+// a new attempt. Every settlement event carries an id; a repeated event is
+// replayed, never disposed twice.
+//
+// This is an in-memory model. "Restart" means the process lost everything
+// that was not committed; committed state stands for what a real system has
+// durably stored. Whether a real store and channel give those guarantees is
+// outside what Morva can check.
+system Payout {
+  enum Status {
+    Intent
+    Submitted
+    Unknown
+    Paid
+    Released
+    ReviewPaid
+    ReviewReleased
+  }
+  enum Verdict {
+    Success
+    Failure
+  }
+  entity Attempt {
+    status: Status
+    amount: Money<PHP>
+    held: Money<PHP>
+    paid: Money<PHP>
+    released: Money<PHP>
+    attempts: Integer
+    invariant held + paid + released == amount
+  }
+  // Settlement evidence: a channel callback or a query answer.
+  entity Evidence {
+    id: Integer
+    verdict: Verdict
+    authoritative: Boolean
+  }
+
+  action Submit(p: Attempt) {
+    requires p.status == Intent
+    effects p.status = Submitted
+  }
+  action NewAttempt(p: Attempt) {
+    requires p.status == Released
+    effects {
+      p.status = Intent
+      p.held += p.released
+      p.released = 0
+      p.attempts += 1
+    }
+  }
+
+  // A restart forgets nothing that was committed; a pending attempt becomes
+  // Unknown and keeps its hold until evidence arrives.
+  action RestartPending(p: Attempt) {
+    requires p.status == Intent || p.status == Submitted || p.status == Unknown
+    effects p.status = Unknown
+  }
+  action RestartSettled(p: Attempt) {
+    requires p.status == Paid || p.status == Released || p.status == ReviewPaid || p.status == ReviewReleased
+  }
+  dispatch Restart(p: Attempt) { RestartPending, RestartSettled }
+
+  action Hint(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires !e.authoritative
+  }
+  action SucceedPending(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Success
+    requires p.status == Intent || p.status == Submitted || p.status == Unknown
+    effects {
+      p.status = Paid
+      p.paid += p.held
+      p.held = 0
+    }
+  }
+  action FailPending(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Failure
+    requires p.status == Intent || p.status == Submitted || p.status == Unknown
+    effects {
+      p.status = Released
+      p.released += p.held
+      p.held = 0
+    }
+  }
+  action SucceedSettled(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Success
+    requires p.status == Paid || p.status == ReviewPaid || p.status == ReviewReleased
+  }
+  action SucceedAfterRelease(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Success
+    requires p.status == Released
+    effects p.status = ReviewReleased
+  }
+  action FailSettled(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Failure
+    requires p.status == Released || p.status == ReviewPaid || p.status == ReviewReleased
+  }
+  action FailAfterPayment(p: Attempt, e: Evidence) {
+    idempotency key e.id
+    requires e.authoritative
+    requires e.verdict == Failure
+    requires p.status == Paid
+    effects p.status = ReviewPaid
+  }
+  dispatch Settle(p: Attempt, e: Evidence) {
+    Hint, SucceedPending, FailPending, SucceedSettled, SucceedAfterRelease, FailSettled, FailAfterPayment
+  }
+
+  // 1. Interrupted after the intent was stored, before the channel call.
+  scenario AfterIntentSuccess {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given ok.id = 1
+    given ok.verdict = Success
+    given ok.authoritative = true
+    run Restart(p)
+    expect p.status == Unknown
+    expect p.held == 33
+    run Settle(p, ok)
+    expect p.paid == 33
+    expect p.held == 0
+  }
+  scenario AfterIntentFailure {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given no.id = 1
+    given no.verdict = Failure
+    given no.authoritative = true
+    run Restart(p)
+    expect p.held == 33
+    run Settle(p, no)
+    expect p.released == 33
+    expect p.held == 0
+  }
+  // 2. The channel finished, the local record did not. A failure hint
+  // arrives first and must not release the funds.
+  scenario AfterChannelSuccess {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given hint.id = 1
+    given hint.verdict = Failure
+    given hint.authoritative = false
+    given ok.id = 2
+    given ok.verdict = Success
+    given ok.authoritative = true
+    run Submit(p)
+    run Restart(p)
+    run Settle(p, hint)
+    expect p.held == 33
+    expect p.released == 0
+    run Settle(p, ok)
+    expect p.paid == 33
+  }
+  scenario AfterChannelFailure {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given hint.id = 1
+    given hint.verdict = Failure
+    given hint.authoritative = false
+    given no.id = 2
+    given no.verdict = Failure
+    given no.authoritative = true
+    run Submit(p)
+    run Restart(p)
+    run Settle(p, hint)
+    expect p.held == 33
+    run Settle(p, no)
+    expect p.released == 33
+  }
+  // 3. The local confirmation was stored. A restart changes nothing and a
+  // repeated callback is replayed, not disposed again.
+  scenario AfterConfirmSuccess {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given ok.id = 1
+    given ok.verdict = Success
+    given ok.authoritative = true
+    given again.id = 1
+    given again.verdict = Success
+    given again.authoritative = true
+    run Submit(p)
+    run Settle(p, ok)
+    run Restart(p)
+    expect p.status == Paid
+    run Settle(p, again)
+    expect p.paid == 33
+    expect p.held == 0
+  }
+  scenario AfterConfirmFailure {
+    given p.status = Intent
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given no.id = 1
+    given no.verdict = Failure
+    given no.authoritative = true
+    given again.id = 1
+    given again.verdict = Failure
+    given again.authoritative = true
+    run Submit(p)
+    run Settle(p, no)
+    run Restart(p)
+    expect p.status == Released
+    run Settle(p, again)
+    expect p.released == 33
+  }
+  // Contradicting evidence after payment goes to review and blocks a new
+  // attempt (the NewAttempt step is rejected).
+  scenario ContradictionBlocksRetry {
+    given p.status = Submitted
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given ok.id = 1
+    given ok.verdict = Success
+    given ok.authoritative = true
+    given late.id = 2
+    given late.verdict = Failure
+    given late.authoritative = true
+    run Settle(p, ok)
+    run Settle(p, late)
+    expect p.status == ReviewPaid
+    expect p.paid == 33
+    run NewAttempt(p)
+    expect p.attempts == 2
+  }
+  // A released attempt may start again: the hold comes back.
+  scenario RetryAfterRelease {
+    given p.status = Submitted
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given no.id = 1
+    given no.verdict = Failure
+    given no.authoritative = true
+    run Settle(p, no)
+    run NewAttempt(p)
+    expect p.held == 33
+    expect p.attempts == 2
+  }
+  // The same event id with a different verdict is a conflict, not a second
+  // disposition.
+  scenario ConflictingDuplicate {
+    given p.status = Submitted
+    given p.amount = 33
+    given p.held = 33
+    given p.paid = 0
+    given p.released = 0
+    given p.attempts = 1
+    given ok.id = 7
+    given ok.verdict = Success
+    given ok.authoritative = true
+    given forged.id = 7
+    given forged.verdict = Failure
+    given forged.authoritative = true
+    run Settle(p, ok)
+    run Settle(p, forged)
+    expect p.paid == 33
+  }
+}
