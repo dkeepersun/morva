@@ -393,3 +393,25 @@ fn arithmetic_precedence_and_leading_groups_parse_as_expected() {
     assert!(codes(&model(fields, "requires (a.x + 1) * 2 > 0")).is_empty());
     assert!(codes(&model(fields, "requires (a.x > 0) || a.y > 0")).is_empty());
 }
+
+/// DKS-1193: an audit recomputes fee and shares from the raw amount. The
+/// 81/119 split keeps conservation (81 + 119 + 200 = 400) but breaks the
+/// floor rule for the 20% share, and the audit rejects it there.
+#[test]
+fn audit_rejects_a_conserving_split_that_breaks_the_ratio() {
+    let source = include_str!("../../../examples/settlement-fee.morva");
+    let document = parse(source).expect("valid syntax");
+    assert!(check(&document).is_empty());
+    let accepted = simulate(&document, "AuditAccepts400").expect("scenario");
+    assert!(accepted.succeeded(), "{:?}", accepted.failure);
+    let rejected = simulate(&document, "AuditRejects81And119").expect("scenario");
+    assert_eq!(rejected.outcome, SimulationOutcome::Rejected);
+    let failure = rejected.failure.expect("failure");
+    assert_eq!(failure.phase, SimulationPhase::Requires);
+    assert_eq!(
+        &source[failure.span.start..failure.span.end],
+        "o.first == div_floor(o.fee * o.first_bp, 10000)"
+    );
+    let low = simulate(&document, "TierFee10025").expect("scenario");
+    assert!(low.succeeded(), "{:?}", low.failure);
+}

@@ -776,7 +776,7 @@ fn ordered_comparisons_require_integer_or_decimal_operands() {
         .expect("Boolean ordering must be rejected");
     assert_eq!(
         diagnostic.message,
-        "operator '>' requires Integer, Decimal, or same-currency Money operands, found Boolean and Boolean"
+        "operator '>' requires Integer, Decimal, Date, or same-currency Money operands, found Boolean and Boolean"
     );
     let start = source
         .find("enabled > false")
@@ -1758,7 +1758,10 @@ fn capability_inventory_matches_public_language_behavior() {
             .iter()
             .map(|(alias, _)| alias),
     ) {
-        let source = format!("system Shop {{\n  entity Item {{ value: {name} }}\n}}\n");
+        // `List<Entity>` names a declared element entity.
+        let source = format!(
+            "system Shop {{\n  entity Entity {{ id: Integer }}\n  entity Item {{ value: {name} }}\n}}\n"
+        );
         let document = parse(&source).expect("listed builtin type parses");
         assert!(check(&document).is_empty(), "{name}");
     }

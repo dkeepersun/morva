@@ -26,8 +26,9 @@ pub use project::{
     ProjectNotice, ProjectSource, SourceId, SourceMap,
 };
 pub use simulate::{
-    PhaseResult, SimulationFailure, SimulationOutcome, SimulationPhase, SimulationReport,
-    StateChange, StepReport, Value, simulate, simulate_with_mode,
+    IdempotencyDecision, IdempotencyResult, PhaseResult, SimulationFailure, SimulationOutcome,
+    SimulationPhase, SimulationReport, StateChange, StepReport, Value, simulate,
+    simulate_with_mode,
 };
 
 pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {

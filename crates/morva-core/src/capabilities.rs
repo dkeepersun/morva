@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 4;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -94,6 +94,21 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Critical,
         ),
         item(
+            "List<Entity> fields read through sum and count with where filters",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
+            "Date values, calendar arithmetic, and business_date with UTC offset and day cutoff",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
+            "idempotency key (replay on same parameters, conflict on different ones)",
+            SupportLevel::Executable,
+            Criticality::Critical,
+        ),
+        item(
             "String and ID fields",
             SupportLevel::Checked,
             Criticality::Advisory,
@@ -140,6 +155,8 @@ pub fn capabilities() -> CapabilityInventory {
             "arithmetic (+, -, * and unary -, checked for overflow)",
             "grouped arithmetic",
             "built-in function call",
+            "aggregate over a list (sum, count, where)",
+            "list of instances (scenario given only)",
         ],
         comparison_operators: BinaryOperator::ALL.map(BinaryOperator::as_str).to_vec(),
         assignment_operators: AssignmentOperator::ALL
@@ -149,14 +166,28 @@ pub fn capabilities() -> CapabilityInventory {
             .map(ArithmeticOperator::as_str)
             .to_vec(),
         functions: BuiltinFunction::ALL.map(BuiltinFunction::as_str).to_vec(),
-        literals: vec!["Integer", "Decimal", "Boolean", "enum member"],
+        literals: vec![
+            "Integer",
+            "Decimal",
+            "Boolean",
+            "enum member",
+            "instance list",
+        ],
         builtin_types: BUILTIN_TYPE_NAMES
             .iter()
             .copied()
-            .chain(["Money<CUR>"])
+            .chain(["Money<CUR>", "List<Entity>"])
             .collect(),
         builtin_type_aliases: BUILTIN_TYPE_ALIASES.to_vec(),
-        simulation_value_types: vec!["enum member", "Boolean", "Integer", "Decimal", "Money"],
+        simulation_value_types: vec![
+            "enum member",
+            "Boolean",
+            "Integer",
+            "Decimal",
+            "Money",
+            "Date",
+            "List",
+        ],
         simulation_phases: SimulationPhase::ALL.map(SimulationPhase::as_str).to_vec(),
         compatibility_containers: COMPATIBILITY_CONTAINER_KINDS.to_vec(),
         soft_behaviors: SoftBehaviorKind::ALL.map(SoftBehaviorKind::as_str).to_vec(),
@@ -167,10 +198,11 @@ pub fn capabilities() -> CapabilityInventory {
             "implicit numeric or currency conversion",
             "Decimal-valued division (div_* and prorate_* return Integer or Money)",
             "String literals",
-            "collections and one-to-many relationships",
+            "collections other than List<Entity>; list writes in effects; grouping keys as values",
             "optional fields",
             "quantifiers",
-            "date, time, and duration types",
+            "time-of-day and duration types (instants are Integer epoch seconds)",
+            "idempotency entry expiry and remembered failures",
             "checked-semantics protocol projection of dispatch and multi-run scenarios",
             "module scoping and qualified names",
             "state machine semantics for lifecycle",

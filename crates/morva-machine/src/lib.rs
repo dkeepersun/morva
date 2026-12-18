@@ -660,6 +660,42 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
             ),
             ("location", model.locate(expression.span)),
         ]),
+        ExprKind::Aggregate {
+            function,
+            binder,
+            source,
+            filters,
+            value,
+        } => {
+            let mut fields = vec![
+                ("kind", Json::string("aggregate")),
+                ("function", Json::string(function.as_str())),
+                ("row", Json::string(&binder.text)),
+                ("source", ast_path(source, model)),
+                (
+                    "where",
+                    Json::Array(
+                        filters
+                            .iter()
+                            .map(|filter| ast_expression(filter, model))
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(value) = value {
+                fields.push(("value", ast_expression(value, model)));
+            }
+            fields.push(("location", model.locate(expression.span)));
+            Json::Object(fields)
+        }
+        ExprKind::List(items) => Json::Object(vec![
+            ("kind", Json::string("list")),
+            (
+                "items",
+                Json::Array(items.iter().map(|item| Json::string(&item.text)).collect()),
+            ),
+            ("location", model.locate(expression.span)),
+        ]),
     }
 }
 
@@ -1018,6 +1054,27 @@ pub fn simulate_report_with_mode(
                     ("outcome", Json::string(step.outcome.as_str())),
                     ("committed_state", state_json(step.committed_state())),
                     ("failure", failure_json(&step.failure)),
+                    (
+                        "idempotency",
+                        step.idempotency.as_ref().map_or(Json::Null, |result| {
+                            Json::Object(vec![
+                                (
+                                    "key",
+                                    Json::Array(
+                                        result.key.iter().map(|part| Json::string(part)).collect(),
+                                    ),
+                                ),
+                                ("decision", Json::string(result.decision.as_str())),
+                                (
+                                    "first_step",
+                                    result
+                                        .decision
+                                        .first_step()
+                                        .map_or(Json::Null, |step| Json::UInt(step as u64)),
+                                ),
+                            ])
+                        }),
+                    ),
                 ])
             })
             .collect(),
@@ -1071,6 +1128,18 @@ fn value_json(value: &Value) -> Json {
             ("type", Json::string("enum")),
             ("enum", Json::string(type_name)),
             ("member", Json::string(member)),
+        ]),
+        Value::Date(_) => Json::Object(vec![
+            ("type", Json::string("date")),
+            ("value", Json::string(&value.to_string())),
+        ]),
+        Value::List { element, items } => Json::Object(vec![
+            ("type", Json::string("list")),
+            ("element", Json::string(element)),
+            (
+                "items",
+                Json::Array(items.iter().map(|item| Json::string(item)).collect()),
+            ),
         ]),
     }
 }

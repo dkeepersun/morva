@@ -72,9 +72,46 @@ entity Order {
 }
 ```
 
-当前内建类型名：`Bool`/`Boolean`、`Decimal`、`ID`/`Id`、`Int`/`Integer`、`String`，以及带币种的金额 `Money<CUR>`（`CUR` 必须是三个大写 ASCII 字母，例如 `Money<PHP>`，否则报 `MORVA2025`）。静态检查把 `Bool`/`Boolean`、`Int`/`Integer` 和 `ID`/`Id` 分别视为同一 canonical 类型；模拟值支持 Boolean、Integer、Decimal、Money 与 enum。
+当前内建类型名：`Bool`/`Boolean`、`Date`、`Decimal`、`ID`/`Id`、`Int`/`Integer`、`String`，带币种的金额 `Money<CUR>` 和 entity 行列表 `List<E>`（`CUR` 必须是三个大写 ASCII 字母，例如 `Money<PHP>`，否则报 `MORVA2025`）。静态检查把 `Bool`/`Boolean`、`Int`/`Integer` 和 `ID`/`Id` 分别视为同一 canonical 类型；模拟值支持 Boolean、Integer、Decimal、Money 与 enum。
 
 `Money<CUR>` 的值是该币种最小单位的 64 位整数（例如 PHP 分），精度就是最小单位；更粗的精度用显式舍入除法表达。`Decimal` 是精确十进制（尾数 + 小数位），不是浮点。
+
+### 列表（DKS-1190）
+
+`List<E>` 是 entity `E` 的行列表，只能作为 entity 字段类型，元素必须是 entity（否则 `MORVA2031`）。列表在 effect 中只读：不能赋值或 `+=`（`MORVA2016/2017`）。读取只通过两个聚合：
+
+```morva
+effects b.a_php_x = sum(r in b.php where r.merchant == A where r.account == X, r.amount)
+effects b.rows = count(r in b.php)
+```
+
+- `r` 是行名，只在聚合内可见，不能与参数或字段同名（`MORVA2033`）。每个 `where` 都是 Boolean 谓词，全部成立的行才计入（多个 `where` 即合取）。
+- `sum` 只能累加行上的一个数值字段（`r.amount`，否则 `MORVA2033`），结果类型就是该字段类型；空列表得到该类型的 0；溢出使动作被拒绝。`count` 得 Integer。
+- 币种是类型的一部分：PHP 行和 USD 行放在不同类型的列表里，把 USD 列表的和赋给 PHP 字段在检查阶段报 `MORVA2026`，并指向该表达式。
+- 分组按维度写成多个带 `where` 的 `sum`。漏掉维度的分组可以用"各组之和等于总和"的 `ensures` 抓出，失败 span 指向该 ensures。
+
+scenario 中列表以实例名给出，行字段像 run 实参一样逐个给值：
+
+```morva
+given b.php = [r1, r2]
+given r1.amount = 70
+given r2.amount = 30
+```
+
+同一列表中同一实例出现两次报 `MORVA3018`（相同取值的两行要用两个实例）；一个实例名在整个 scenario 中只能是一种 entity（`MORVA3016`）。行实例的字段当前只能在聚合内读取，scenario `expect` 不能直接写 `r1.amount`。完整示例：`examples/settlement-group.morva`（FIN-GROUP-01）。
+
+### 日期（DKS-1192）
+
+`Date` 是不带时区的日历日（1–9999 年）。函数：
+
+| 函数 | 结果 |
+|---|---|
+| `date(y, m, d)` | Date；常量参数不是有效日期时报 `MORVA2034` |
+| `add_days(Date, Integer)` | Date |
+| `days_between(from, to)` | Integer，`to - from` 的天数 |
+| `business_date(秒, UTC 偏移分钟, 日切分钟)` | Date |
+
+`business_date` 是从时刻（Integer，UTC epoch 秒）到营业日的唯一途径，偏移和日切都必须写出：营业日 D 从当地 D 日 00:00 加日切分钟开始，`-120` 表示前一天 22:00 开始，`0` 表示零点，`240` 表示 04:00。偏移范围 ±18:00，日切范围 ±12:00，超出使动作被拒绝。Date 只能和 Date 比较（`MORVA2015`），不能做 `+ -`（用 `add_days`/`days_between`）。scenario 中 Date 字段写 `given x.on = date(2026, 1, 7)`。示例：`examples/rolling-reserve.morva`（FIN-RESERVE-01，按批次滚动释放保证金，累计法保证重复执行不多放）。
 
 ### Action
 
@@ -160,7 +197,7 @@ scenario Replay {
 
 run 实参只能绑定 entity，所以"每次金额不同的多次退款"写成多个请求 entity（`r1`、`r2`……），金额在 given 里给出，动作用请求上的 `booked` 标记保证同一请求只记一次。`examples/payin-refund.morva`（DKS-1191）用这种写法表达 PayHub 的代收部分退款：手续费在入账时按当时费率定下（快照，之后改费率不影响），每次退还 `prorate_trunc(手续费, 累计退款, 实收) − 已退`（累计法），几次退完与一次退完相同；对照 finance/v1 的半入口径（`prorate_half_up`）。重复退款、超出实收、已退手续费超过原手续费三条拒绝路径各有一个 scenario，`tests/refund.rs` 检查它们在哪一步被拒。
 
-限制：run 还不能直接传金额等值参数，请求个数要在 scenario 里事先声明；集合与"对全部退款求和"见 DKS-1190，幂等键见 DKS-1198。
+限制：run 还不能直接传金额等值参数，请求个数要在 scenario 里事先声明。列表聚合见上文"列表"，幂等键见"可执行幂等键"。
 
 ## 4. 表达式
 
@@ -227,6 +264,28 @@ module service event flow lifecycle policy
 
 Action 中可出现：
 
+### 可执行幂等键（DKS-1198）
+
+```morva
+action Book(w: Wallet, r: Request) {
+  idempotency key r.tenant, r.order_no
+  ...
+}
+```
+
+`idempotency key` 后是一个或多个动作参数上的标量或 enum 字段（否则 `MORVA2035`），每个 action 至多一条（`MORVA1028`）。模拟时，在同一个 scenario 内按 run 目标（action 或 dispatch 名）记住已提交的键：
+
+- 首次使用并提交：`first`，记住请求指纹——持有键的实参的全部字段，去掉本动作自己写的字段。
+- 同键、指纹相同：`replayed`，不执行任何阶段，不产生变更，只检查该步的 expect；报告 `first_step`。
+- 同键、指纹不同：`conflict`，该步在 requires 阶段被拒绝，消息写出第一个不同的字段。
+- 被拒绝的一步不占用键（`not_recorded`），且被拒绝即结束 scenario。条目在 scenario 内不过期；真实系统的过期、失败缓存和持久化不在模拟范围内。
+
+dispatch 的全部 handler 必须声明相同的键（按参数位置比较，`MORVA3017`），键在选择 handler 之前判断，所以状态已变的重复事件仍被识别为重放。报告的每一步带 `idempotency { key, decision, first_step }`。示例：`examples/idempotent-payin.morva`、`examples/payout-compensation.morva`（DKS-1199，三个中断点 × 两种终态、矛盾终态转复核）。
+
+旧写法 `idempotent by ...` 保持原样，仍是未执行的软行为（严格模式下失败）。
+
+### 软行为
+
 ```morva
 atomic
 idempotent by order.id
@@ -270,7 +329,7 @@ Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使�
 
 ## 9. 不受支持的语法/语义
 
-当前不支持 String/ID 字面量、`&&` 逻辑运算、内建数值函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、集合、时间、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
+当前不支持 String/ID 字面量、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
 
 ## 10. 稳定性说明
 

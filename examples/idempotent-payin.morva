@@ -1,0 +1,82 @@
+// DKS-1198: an executable idempotency key. A pay-in request is booked once
+// per (tenant, merchant order number). The same key with the same request
+// replays the first result and books nothing again; the same key with a
+// different amount is a conflict and is rejected. Another tenant with the
+// same order number is a different key.
+system Payin {
+  enum Tenant {
+    T1
+    T2
+  }
+  entity Request {
+    tenant: Tenant
+    order_no: Integer
+    amount: Money<PHP>
+  }
+  entity Wallet {
+    balance: Money<PHP>
+    bookings: Integer
+  }
+  action Book(w: Wallet, r: Request) {
+    idempotency key r.tenant, r.order_no
+    requires r.amount > 0
+    effects {
+      w.balance += r.amount
+      w.bookings += 1
+    }
+  }
+
+  scenario Replay {
+    given w.balance = 0
+    given w.bookings = 0
+    given first.tenant = T1
+    given first.order_no = 1001
+    given first.amount = 500
+    given again.tenant = T1
+    given again.order_no = 1001
+    given again.amount = 500
+    run Book(w, first)
+    expect w.balance == 500
+    run Book(w, again)
+    expect w.balance == 500
+    expect w.bookings == 1
+  }
+  scenario Conflict {
+    given w.balance = 0
+    given w.bookings = 0
+    given first.tenant = T1
+    given first.order_no = 1001
+    given first.amount = 500
+    given changed.tenant = T1
+    given changed.order_no = 1001
+    given changed.amount = 800
+    run Book(w, first)
+    expect w.balance == 500
+    run Book(w, changed)
+    expect w.balance == 500
+  }
+  scenario OtherTenant {
+    given w.balance = 0
+    given w.bookings = 0
+    given first.tenant = T1
+    given first.order_no = 1001
+    given first.amount = 500
+    given other.tenant = T2
+    given other.order_no = 1001
+    given other.amount = 500
+    run Book(w, first)
+    run Book(w, other)
+    expect w.balance == 1000
+    expect w.bookings == 2
+  }
+  // A rejected attempt is not remembered (decision not_recorded).
+  scenario RejectedNotRecorded {
+    given w.balance = 0
+    given w.bookings = 0
+    given bad.tenant = T1
+    given bad.order_no = 1002
+    given bad.amount = 0
+    run Book(w, bad)
+    expect w.balance == 0
+  }
+}

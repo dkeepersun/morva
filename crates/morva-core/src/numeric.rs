@@ -10,6 +10,65 @@ use std::cmp::Ordering;
 use crate::ast::RoundingMode as Rounding;
 use crate::simulate::Value;
 
+/// Days since 1970-01-01 for a proleptic Gregorian date in years 1..=9999,
+/// or `None` when the date does not exist.
+pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i32> {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day < 1 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day > month_days[(month - 1) as usize] {
+        return None;
+    }
+    // Howard Hinnant's days_from_civil.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    i32::try_from(era * 146_097 + doe - 719_468).ok()
+}
+
+/// `(year, month, day)` for days since 1970-01-01.
+pub(crate) fn civil_from_days(days: i32) -> (i64, i64, i64) {
+    let z = i64::from(days) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Keeps a computed date inside the supported years 1..=9999.
+pub(crate) fn checked_date(days: i64) -> Result<Value, String> {
+    let min = i64::from(days_from_civil(1, 1, 1).expect("valid"));
+    let max = i64::from(days_from_civil(9999, 12, 31).expect("valid"));
+    if (min..=max).contains(&days) {
+        Ok(Value::Date(days as i32))
+    } else {
+        Err("date is outside years 1..=9999".to_owned())
+    }
+}
+
 /// Largest Decimal scale kept by exact multiplication.
 const MAX_DECIMAL_SCALE: u32 = 36;
 
@@ -53,7 +112,7 @@ fn rational(value: &Value) -> Option<(i128, u32, Option<&str>)> {
         Value::Integer(value) => Some((i128::from(*value), 0, None)),
         Value::Decimal { mantissa, scale } => Some((*mantissa, *scale, None)),
         Value::Money { currency, minor } => Some((i128::from(*minor), 0, Some(currency))),
-        Value::Boolean(_) | Value::Enum { .. } => None,
+        Value::Boolean(_) | Value::Enum { .. } | Value::Date(_) | Value::List { .. } => None,
     }
 }
 
@@ -165,7 +224,9 @@ pub(crate) fn negate(value: &Value) -> Result<Value, String> {
             currency: currency.clone(),
             minor: minor.checked_neg().ok_or_else(overflow)?,
         }),
-        Value::Boolean(_) | Value::Enum { .. } => Err(not_numeric()),
+        Value::Boolean(_) | Value::Enum { .. } | Value::Date(_) | Value::List { .. } => {
+            Err(not_numeric())
+        }
     }
 }
 

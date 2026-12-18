@@ -1,0 +1,70 @@
+// FIN-GROUP-01 (DKS-1190): five settlement rows grouped by merchant,
+// currency, and account. Currency is part of the type: PHP rows and USD rows
+// live in separate typed lists, so a PHP total can never absorb a USD row
+// (MORVA2026 at the offending expression). Merchant and account are enums.
+system Settlement {
+  enum Merchant {
+    A
+    B
+  }
+  enum Account {
+    X
+    Y
+  }
+  entity PhpRow {
+    merchant: Merchant
+    account: Account
+    amount: Money<PHP>
+  }
+  entity UsdRow {
+    merchant: Merchant
+    account: Account
+    amount: Money<USD>
+  }
+  entity Batch {
+    php: List<PhpRow>
+    usd: List<UsdRow>
+    a_php_x: Money<PHP>
+    b_php_x: Money<PHP>
+    a_usd_x: Money<USD>
+    a_php_y: Money<PHP>
+    rows: Integer
+  }
+  action Group(b: Batch) {
+    effects {
+      b.a_php_x = sum(r in b.php where r.merchant == A where r.account == X, r.amount)
+      b.b_php_x = sum(r in b.php where r.merchant == B where r.account == X, r.amount)
+      b.a_usd_x = sum(r in b.usd where r.merchant == A where r.account == X, r.amount)
+      b.a_php_y = sum(r in b.php where r.merchant == A where r.account == Y, r.amount)
+      b.rows = count(r in b.php) + count(r in b.usd)
+    }
+    // Every row lands in exactly one reported group.
+    ensures b.a_php_x + b.b_php_x + b.a_php_y == sum(r in b.php, r.amount)
+    ensures b.a_usd_x == sum(r in b.usd, r.amount)
+  }
+  scenario FiveRows {
+    given b.php = [r1, r2, r3, r5]
+    given b.usd = [r4]
+    given r1.merchant = A
+    given r1.account = X
+    given r1.amount = 70
+    given r2.merchant = A
+    given r2.account = X
+    given r2.amount = 30
+    given r3.merchant = B
+    given r3.account = X
+    given r3.amount = 20
+    given r4.merchant = A
+    given r4.account = X
+    given r4.amount = 7
+    given r5.merchant = A
+    given r5.account = Y
+    given r5.amount = 6
+    run Group(b)
+    expect b.a_php_x == 100
+    expect b.b_php_x == 20
+    expect b.a_usd_x == 7
+    expect b.a_php_y == 6
+    expect b.rows == 5
+  }
+}
