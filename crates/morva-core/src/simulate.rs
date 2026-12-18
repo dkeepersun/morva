@@ -25,6 +25,8 @@ pub enum Value {
     },
     /// Calendar day as days since 1970-01-01 (DKS-1192).
     Date(i32),
+    /// Text of a String or ID field (DKS-1310). Only `==` and `!=` apply.
+    String(String),
     /// The entity instances of a `List<element>` field, in given order
     /// (DKS-1190). Row fields live in the state under `instance.field`.
     List {
@@ -46,6 +48,7 @@ impl fmt::Display for Value {
                 write!(f, "{year:04}-{month:02}-{day:02}")
             }
             Self::List { items, .. } => write!(f, "[{}]", items.join(", ")),
+            Self::String(text) => write!(f, "{text:?}"),
         }
     }
 }
@@ -311,6 +314,8 @@ struct Binding<'a> {
 #[derive(Default)]
 struct EvaluationContext<'a> {
     aliases: HashMap<&'a str, &'a str>,
+    /// Scalar run arguments by parameter name (DKS-1311).
+    scalars: HashMap<&'a str, Value>,
     entity_argument: Option<&'a str>,
     entity: Option<&'a Entity>,
 }
@@ -396,6 +401,22 @@ pub fn simulate_with_mode(
                         behavior.span,
                     ));
                 }
+            }
+        }
+    }
+    // An opaque rule is never evaluated, so a PASS would be a false claim
+    // whatever the mode (DKS-1309).
+    for target in &targets {
+        for action in target.candidates() {
+            if let Some(rule) = action.opaque_rules.first() {
+                return Err(Diagnostic::new(
+                    "MORVA4005",
+                    format!(
+                        "action '{}' contains an opaque rule and cannot be simulated: {:?}",
+                        action.name.text, rule.reason
+                    ),
+                    rule.span,
+                ));
             }
         }
     }
@@ -655,8 +676,12 @@ fn resolve_target<'a>(run: &Run, model: &Model<'a>) -> Result<Target<'a>, Diagno
     Ok(Target::Dispatch(dispatch, handlers))
 }
 
-fn action_context<'a>(bindings: &[Binding<'a>]) -> EvaluationContext<'a> {
+fn action_context<'a>(
+    bindings: &[Binding<'a>],
+    scalars: HashMap<&'a str, Value>,
+) -> EvaluationContext<'a> {
     EvaluationContext {
+        scalars,
         aliases: bindings
             .iter()
             .map(|binding| {
@@ -687,7 +712,7 @@ fn select_handler<'a>(
             message: format!("handler '{}' binding is not simulatable", handler.name.text),
             span: run.span,
         })?;
-        let context = action_context(&bindings);
+        let context = action_context(&bindings, HashMap::new());
         let mut holds = true;
         for expression in action_predicates(handler, &[ClauseKind::Requires, ClauseKind::Invariant])
         {
@@ -749,6 +774,7 @@ fn run_step<'a>(
     for binding in &entity_bindings {
         let context = EvaluationContext {
             aliases: HashMap::new(),
+            scalars: HashMap::new(),
             entity_argument: Some(&binding.argument.text),
             entity: Some(binding.entity),
         };
@@ -773,7 +799,11 @@ fn run_step<'a>(
         }
     };
     let bindings = build_bindings(&action.parameters, run, model).expect("resolved");
-    let action_context = action_context(&bindings);
+    let scalars = match scalar_arguments(&action.parameters, run, model) {
+        Ok(scalars) => scalars,
+        Err(error) => return step_fail(step, SimulationPhase::Requires, error),
+    };
+    let action_context = action_context(&bindings, scalars);
 
     for expression in action_predicates(action, &[ClauseKind::Requires, ClauseKind::Invariant]) {
         if let Err(error) = require_true(expression, &action_context, &step.state, model) {
@@ -870,6 +900,7 @@ fn run_step<'a>(
     for binding in &entity_bindings {
         let context = EvaluationContext {
             aliases: HashMap::new(),
+            scalars: HashMap::new(),
             entity_argument: Some(&binding.argument.text),
             entity: Some(binding.entity),
         };
@@ -931,7 +962,7 @@ fn idempotent_step<'a>(
         return run_step(index, run, target, expects, pre_state, model);
     };
     let bindings = build_bindings(&declaring.parameters, run, model).expect("resolved");
-    let context = action_context(&bindings);
+    let context = action_context(&bindings, HashMap::new());
     let mut key = Vec::new();
     for path in &idempotency.keys {
         match evaluate_value(
@@ -1069,10 +1100,21 @@ fn fingerprint(
         }
     }
     let mut print = Vec::new();
+    // Scalar run arguments are part of the request itself (DKS-1311).
+    if let Ok(scalars) = scalar_arguments(parameters, run, model) {
+        for parameter in parameters {
+            if let Some(value) = scalars.get(parameter.name.text.as_str()) {
+                print.push((parameter.name.text.clone(), Some(value.clone())));
+            }
+        }
+    }
     for (position, (parameter, argument)) in parameters.iter().zip(&run.arguments).enumerate() {
         if !owners.contains(&position) {
             continue;
         }
+        let Some(argument) = argument.instance() else {
+            continue;
+        };
         let Some(entity) = model
             .entities
             .get(parameter.type_name.text.as_str())
@@ -1182,18 +1224,57 @@ fn build_bindings<'a>(
     if parameters.len() != run.arguments.len() {
         return None;
     }
-    parameters
-        .iter()
-        .zip(&run.arguments)
-        .map(|(parameter, argument)| {
-            let entities = model.entities.get(parameter.type_name.text.as_str())?;
-            (entities.len() == 1).then(|| Binding {
-                parameter,
-                argument,
-                entity: entities[0],
-            })
-        })
-        .collect()
+    let mut bindings = Vec::new();
+    for (parameter, argument) in parameters.iter().zip(&run.arguments) {
+        let Some(entities) = model.entities.get(parameter.type_name.text.as_str()) else {
+            // A scalar parameter: its value comes from [`scalar_arguments`].
+            continue;
+        };
+        if entities.len() != 1 {
+            return None;
+        }
+        bindings.push(Binding {
+            parameter,
+            argument: argument.instance()?,
+            entity: entities[0],
+        });
+    }
+    Some(bindings)
+}
+
+/// Evaluates the constant run arguments of scalar parameters (DKS-1311).
+fn scalar_arguments<'a>(
+    parameters: &'a [Parameter],
+    run: &'a Run,
+    model: &Model<'a>,
+) -> Result<HashMap<&'a str, Value>, RuntimeError> {
+    let context = EvaluationContext::default();
+    let state = BTreeMap::new();
+    let mut scalars = HashMap::new();
+    for (parameter, argument) in parameters.iter().zip(&run.arguments) {
+        if model
+            .entities
+            .contains_key(parameter.type_name.text.as_str())
+        {
+            continue;
+        }
+        let value = match argument {
+            RunArgument::Instance(name) => enum_member_value(name, &parameter.type_name, model)?,
+            RunArgument::Value(expression) => {
+                let value = evaluate_value(
+                    expression,
+                    Some(&parameter.type_name),
+                    &context,
+                    &state,
+                    model,
+                )?;
+                coerce(value, &parameter.type_name)
+            }
+        };
+        ensure_value_type(&value, &parameter.type_name, model, argument.span())?;
+        scalars.insert(parameter.name.text.as_str(), value);
+    }
+    Ok(scalars)
 }
 
 fn scenario_field<'a>(path: &Path, instances: &[(&str, &'a Entity)]) -> Option<&'a Field> {
@@ -1298,6 +1379,10 @@ fn evaluate_value(
             }
             ensure_literal_type(expected, &["Int", "Integer"], expression.span)?;
             Ok(Value::Integer(*value))
+        }
+        ExprKind::String(text) => {
+            ensure_literal_type(expected, &["String", "ID", "Id"], expression.span)?;
+            Ok(Value::String(text.clone()))
         }
         ExprKind::Decimal(literal) => {
             ensure_literal_type(expected, &["Decimal"], expression.span)?;
@@ -1549,6 +1634,7 @@ fn evaluate_aggregate(
     for item in &items {
         let mut row = EvaluationContext {
             aliases: context.aliases.clone(),
+            scalars: context.scalars.clone(),
             entity_argument: context.entity_argument,
             entity: context.entity,
         };
@@ -1697,7 +1783,8 @@ fn bare_unbound<'a>(expression: &'a Expr, context: &EvaluationContext<'_>) -> Op
     });
     (path.segments.len() == 1
         && !is_entity_field
-        && !context.aliases.contains_key(name.text.as_str()))
+        && !context.aliases.contains_key(name.text.as_str())
+        && !context.scalars.contains_key(name.text.as_str()))
     .then_some(name)
 }
 
@@ -1708,6 +1795,11 @@ fn evaluate_path(
     state: &BTreeMap<String, Value>,
     model: &Model<'_>,
 ) -> Result<Value, RuntimeError> {
+    if path.segments.len() == 1
+        && let Some(value) = context.scalars.get(path.segments[0].text.as_str())
+    {
+        return Ok(value.clone());
+    }
     if let Some(key) = state_key(path, context) {
         return state.get(&key).cloned().ok_or_else(|| RuntimeError {
             message: format!("uninitialized read of '{key}'"),
@@ -1745,7 +1837,9 @@ fn state_key(path: &Path, context: &EvaluationContext<'_>) -> Option<String> {
 
 fn same_value_type(left: &Value, right: &Value) -> bool {
     match (left, right) {
-        (Value::Boolean(_), Value::Boolean(_)) | (Value::Integer(_), Value::Integer(_)) => true,
+        (Value::Boolean(_), Value::Boolean(_))
+        | (Value::Integer(_), Value::Integer(_))
+        | (Value::String(_), Value::String(_)) => true,
         (
             Value::Enum {
                 type_name: left, ..
@@ -1774,6 +1868,7 @@ fn ensure_value_type(
             type_name == &expected.text && model.enums.contains_key(expected.text.as_str())
         }
         Value::Date(_) => expected.text == "Date",
+        Value::String(_) => matches!(expected.text.as_str(), "String" | "ID" | "Id"),
         Value::List { element, .. } => {
             crate::semantic::list_element_text(&expected.text) == Some(element.as_str())
         }

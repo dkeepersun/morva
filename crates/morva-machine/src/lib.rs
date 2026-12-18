@@ -9,8 +9,8 @@ use morva_core::json::Json;
 use morva_core::{
     AnalysisFinding, Assignment, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
     Expr, ExprKind, Notice, NoticeKind, Path, Project, ProjectDiagnostic, ProjectFinding,
-    STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value, analyze,
-    simulate_with_mode,
+    RunArgument, STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value,
+    analyze, simulate_with_mode,
 };
 
 pub const MACHINE_PROTOCOL: &str = "morva.cli";
@@ -428,6 +428,21 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                 ),
             ),
             (
+                "opaque_rules",
+                Json::Array(
+                    action
+                        .opaque_rules
+                        .iter()
+                        .map(|rule| {
+                            Json::Object(vec![
+                                ("reason", Json::string(&rule.reason)),
+                                ("location", model.locate(rule.span)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
                 "clauses",
                 Json::Array(
                     action
@@ -533,11 +548,15 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                                     Json::Array(
                                         run.arguments
                                             .iter()
-                                            .map(|argument| {
-                                                Json::Object(vec![
-                                                    ("name", Json::string(&argument.text)),
-                                                    ("location", model.locate(argument.span)),
-                                                ])
+                                            .map(|argument| match argument {
+                                                RunArgument::Instance(name) => Json::Object(vec![
+                                                    ("name", Json::string(&name.text)),
+                                                    ("location", model.locate(name.span)),
+                                                ]),
+                                                RunArgument::Value(value) => Json::Object(vec![
+                                                    ("value", ast_expression(value, model)),
+                                                    ("location", model.locate(value.span)),
+                                                ]),
                                             })
                                             .collect(),
                                     ),
@@ -622,6 +641,11 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
             ("right", ast_expression(right, model)),
             ("location", model.locate(expression.span)),
         ]),
+        ExprKind::String(text) => Json::Object(vec![
+            ("kind", Json::string("string")),
+            ("value", Json::string(text)),
+            ("location", model.locate(expression.span)),
+        ]),
         ExprKind::Decimal(literal) => Json::Object(vec![
             ("kind", Json::string("decimal")),
             ("value", Json::string(&literal.to_string())),
@@ -704,6 +728,7 @@ fn ast_expression(expression: &Expr, model: &MachineModel<'_>) -> Json {
 pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     let mut unmodeled_containers = Vec::new();
     let mut unmodeled_behaviors = Vec::new();
+    let mut unmodeled_opaque = Vec::new();
     let mut diagnostics = Vec::new();
     let mut push_notice = |kind: &NoticeKind, name: &str, text: &str, span: Span| {
         let entry_location = source_location(name, text, span);
@@ -722,6 +747,11 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                     ("location", entry_location),
                 ]))
             }
+            NoticeKind::OpaqueRule { action, reason } => unmodeled_opaque.push(Json::Object(vec![
+                ("action", Json::string(action)),
+                ("reason", Json::string(reason)),
+                ("location", entry_location),
+            ])),
         }
     };
     match model {
@@ -851,6 +881,10 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                                 "soft_behavior_count",
                                 Json::UInt(action.soft_behaviors.len() as u64),
                             ),
+                            (
+                                "opaque_rule_count",
+                                Json::UInt(action.opaque_rules.len() as u64),
+                            ),
                         ])
                     })
                     .collect(),
@@ -885,13 +919,17 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     ]);
     let container_count = unmodeled_containers.len() as u64;
     let behavior_count = unmodeled_behaviors.len() as u64;
+    let opaque_count = unmodeled_opaque.len() as u64;
     let summary = Json::Object(vec![
         ("system", Json::string(system)),
         ("modeled", modeled),
         (
             "unmodeled",
             Json::Object(vec![
-                ("item_count", Json::UInt(container_count + behavior_count)),
+                (
+                    "item_count",
+                    Json::UInt(container_count + behavior_count + opaque_count),
+                ),
                 ("compatibility_container_count", Json::UInt(container_count)),
                 (
                     "compatibility_containers",
@@ -899,6 +937,8 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                 ),
                 ("action_soft_behavior_count", Json::UInt(behavior_count)),
                 ("action_soft_behaviors", Json::Array(unmodeled_behaviors)),
+                ("opaque_rule_count", Json::UInt(opaque_count)),
+                ("opaque_rules", Json::Array(unmodeled_opaque)),
             ]),
         ),
     ]);
@@ -1128,6 +1168,10 @@ fn value_json(value: &Value) -> Json {
             ("type", Json::string("enum")),
             ("enum", Json::string(type_name)),
             ("member", Json::string(member)),
+        ]),
+        Value::String(text) => Json::Object(vec![
+            ("type", Json::string("string")),
+            ("value", Json::string(text)),
         ]),
         Value::Date(_) => Json::Object(vec![
             ("type", Json::string("date")),

@@ -240,6 +240,7 @@ impl Parser {
         let mut clauses = Vec::new();
         let mut soft_behaviors = Vec::new();
         let mut idempotency = None;
+        let mut opaque_rules = Vec::new();
         loop {
             self.newlines();
             if self.at_eof() {
@@ -270,6 +271,8 @@ impl Parser {
                     return Err(self.error("MORVA1028", "duplicate idempotency declaration"));
                 }
                 idempotency = Some(self.idempotency()?);
+            } else if self.at_identifier("opaque") {
+                opaque_rules.push(self.opaque_rule()?);
             } else if let Some(kind) = self.current_soft_behavior_kind() {
                 soft_behaviors.push(self.skip_soft_behavior_line(kind)?);
             } else {
@@ -282,6 +285,7 @@ impl Parser {
             clauses,
             soft_behaviors,
             idempotency,
+            opaque_rules,
             span: Span {
                 start: start.start,
                 end: self.previous().span.end,
@@ -423,7 +427,7 @@ impl Parser {
         self.newlines();
         if !self.at_symbol(')') {
             loop {
-                arguments.push(self.declared_name("expected a run argument name")?);
+                arguments.push(self.run_argument()?);
                 self.newlines();
                 if self.at_symbol(')') {
                     break;
@@ -440,6 +444,25 @@ impl Parser {
             arguments,
             span: Span::covering(start, end),
         })
+    }
+
+    /// A bare identifier (other than `true`/`false`) followed by `,` or `)` is
+    /// an instance name or enum member; anything else is a constant
+    /// expression for a scalar parameter.
+    fn run_argument(&mut self) -> Result<RunArgument, Vec<Diagnostic>> {
+        if let TokenKind::Identifier(name) = &self.current().kind
+            && name != "true"
+            && name != "false"
+            && !self.next_is_symbol('(')
+        {
+            return Ok(RunArgument::Instance(
+                self.declared_name("expected a run argument name")?,
+            ));
+        }
+        if self.at_symbol(',') || self.at_symbol(')') || self.at_newline() || self.at_eof() {
+            return Err(self.error("MORVA1020", "expected a run argument name or value"));
+        }
+        Ok(RunArgument::Value(self.additive()?))
     }
 
     fn clause(&mut self, kind: ClauseKind) -> Result<Clause, Vec<Diagnostic>> {
@@ -698,6 +721,13 @@ impl Parser {
                     span: token.span,
                 })
             }
+            TokenKind::String(text) => {
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::String(text.clone()),
+                    span: token.span,
+                })
+            }
             TokenKind::Decimal(text) => {
                 let literal = parse_decimal(text).ok_or_else(|| {
                     vec![Diagnostic::new(
@@ -831,6 +861,34 @@ impl Parser {
             segments.last().expect("path segment").span,
         );
         Ok(Path { segments, span })
+    }
+
+    /// `opaque "reason"`, optionally followed by a skipped `{ ... }` payload.
+    fn opaque_rule(&mut self) -> Result<OpaqueRule, Vec<Diagnostic>> {
+        let start = self.bump().span;
+        let TokenKind::String(reason) = self.current().kind.clone() else {
+            return Err(self.error("MORVA1032", "expected a string reason after opaque"));
+        };
+        let end = self.bump().span;
+        if reason.trim().is_empty() {
+            return Err(vec![Diagnostic::new(
+                "MORVA1032",
+                "opaque reason must not be empty",
+                end,
+            )]);
+        }
+        if self.at_symbol('{') {
+            self.bump();
+            self.skip_balanced_contents()?;
+        }
+        self.line_end("unexpected token after opaque rule")?;
+        Ok(OpaqueRule {
+            reason,
+            span: Span {
+                start: start.start,
+                end: end.end,
+            },
+        })
     }
 
     fn skip_implementation_hint(

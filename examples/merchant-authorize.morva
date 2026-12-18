@@ -1,0 +1,61 @@
+// DKS-1310: string literals for roles, channels, and merchant ids.
+// A request is allowed for an admin, or for the merchant that owns the
+// resource, unless the channel is blocked.
+system Access {
+  enum Decision {
+    Pending
+    Allow
+  }
+
+  entity Request {
+    role: String
+    merchant: ID
+    owner: ID
+    channel: String
+    decision: Decision
+    reason: String
+  }
+
+  action Authorize(r: Request) {
+    requires r.decision == Pending
+    requires r.role == "admin" || r.merchant == r.owner
+    requires r.channel != "blocked"
+    effects r.decision = Allow
+    effects r.reason = "granted"
+    ensures r.reason == "granted"
+  }
+
+  scenario AdminOnAnyMerchant {
+    given r.role = "admin"
+    given r.merchant = "M-002"
+    given r.owner = "M-001"
+    given r.channel = "web"
+    given r.decision = Pending
+    given r.reason = ""
+    run Authorize(r)
+    expect r.decision == Allow
+    expect r.reason == "granted"
+  }
+
+  scenario OwnerOnOwnMerchant {
+    given r.role = "operator"
+    given r.merchant = "M-001"
+    given r.owner = "M-001"
+    given r.channel = "api"
+    given r.decision = Pending
+    given r.reason = ""
+    run Authorize(r)
+    expect r.decision == Allow
+  }
+
+  scenario BlockedChannel {
+    given r.role = "admin"
+    given r.merchant = "M-001"
+    given r.owner = "M-001"
+    given r.channel = "blocked"
+    given r.decision = Pending
+    given r.reason = ""
+    run Authorize(r)
+    expect r.decision == Pending
+  }
+}

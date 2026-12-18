@@ -99,6 +99,10 @@ pub enum CoverageDetails {
         action: String,
         behavior: &'static str,
     },
+    OpaqueRule {
+        action: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +483,10 @@ fn coverage_details(kind: &NoticeKind) -> CoverageDetails {
                 behavior: behavior.as_str(),
             }
         }
+        NoticeKind::OpaqueRule { action, reason } => CoverageDetails::OpaqueRule {
+            action: action.clone(),
+            reason: reason.clone(),
+        },
     }
 }
 
@@ -862,6 +870,11 @@ impl<'a> Projector<'a> {
         let mut instances: HashMap<&'a str, &'a Entity> = HashMap::new();
         let mut arguments = Vec::new();
         for (argument, parameter) in run.arguments.iter().zip(&action.parameters) {
+            let RunArgument::Instance(argument) = argument else {
+                return Err(projection_error(
+                    "scalar run arguments are not projected by checked-semantics protocol v1",
+                ));
+            };
             let resolved = self.named_type(&parameter.type_name)?;
             let ResolvedType::Entity(entity) = resolved else {
                 return Err(projection_error(format!(
@@ -1043,6 +1056,9 @@ impl<'a> Projector<'a> {
             | ExprKind::List(_) => Err(projection_error(
                 "decimal literals and arithmetic are not projected by checked-semantics protocol v1",
             )),
+            ExprKind::String(_) => Err(projection_error(
+                "string literals are not projected by checked-semantics protocol v1",
+            )),
         }
     }
 
@@ -1067,6 +1083,7 @@ impl<'a> Projector<'a> {
                 OperandShape::Typed(ResolvedType::Builtin(semantic::BuiltinType::Boolean))
             }
             ExprKind::Decimal(_)
+            | ExprKind::String(_)
             | ExprKind::Negate(_)
             | ExprKind::Arithmetic { .. }
             | ExprKind::Call { .. }
@@ -2031,6 +2048,11 @@ fn details_members(details: &CoverageDetails) -> Vec<(&'static str, Json)> {
             ("kind", Json::string("action_soft_behavior")),
             ("action", Json::string(action)),
             ("behavior", Json::string(behavior)),
+        ],
+        CoverageDetails::OpaqueRule { action, reason } => vec![
+            ("kind", Json::string("opaque_rule")),
+            ("action", Json::string(action)),
+            ("reason", Json::string(reason)),
         ],
     }
 }

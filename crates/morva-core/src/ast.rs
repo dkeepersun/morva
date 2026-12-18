@@ -232,7 +232,27 @@ pub struct Action {
     /// `idempotency key p.a, p.b`: the executable idempotency key (DKS-1198).
     /// The older `idempotent by ...` stays a parsed, unexecuted soft behavior.
     pub idempotency: Option<Idempotency>,
+    /// `opaque "reason"` rules (DKS-1309): business rules the model admits it
+    /// does not express. They are never evaluated, are always reported, and
+    /// make every scenario that runs the action fail as not simulatable.
+    pub opaque_rules: Vec<OpaqueRule>,
     pub span: Span,
+}
+
+/// An explicitly acknowledged black box inside an action. The optional
+/// `{ ... }` payload after the reason is skipped like an implementation hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpaqueRule {
+    /// The unescaped reason text.
+    pub reason: String,
+    /// From the `opaque` keyword through the reason literal.
+    pub span: Span,
+}
+
+impl RebaseSpans for OpaqueRule {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.span.rebase_spans(base)
+    }
 }
 
 /// An executable idempotency declaration. Within one scenario, a second run
@@ -271,6 +291,9 @@ impl RebaseSpans for Action {
         }
         for behavior in &mut self.soft_behaviors {
             behavior.rebase_spans(base)?;
+        }
+        for rule in &mut self.opaque_rules {
+            rule.rebase_spans(base)?;
         }
         Some(())
     }
@@ -414,8 +437,45 @@ impl RebaseSpans for ScenarioItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     pub action: Name,
-    pub arguments: Vec<Name>,
+    pub arguments: Vec<RunArgument>,
     pub span: Span,
+}
+
+/// One positional `run` argument (DKS-1311). An entity parameter takes an
+/// instance name. A scalar parameter takes a constant: an Integer, Decimal,
+/// Boolean or string literal, a negative constant, `date(...)`, or a bare
+/// enum member (parsed as [`RunArgument::Instance`] and resolved by the
+/// parameter's type).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunArgument {
+    Instance(Name),
+    Value(Expr),
+}
+
+impl RunArgument {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Instance(name) => name.span,
+            Self::Value(expression) => expression.span,
+        }
+    }
+
+    /// The instance name, when the argument is a bare identifier.
+    pub fn instance(&self) -> Option<&Name> {
+        match self {
+            Self::Instance(name) => Some(name),
+            Self::Value(_) => None,
+        }
+    }
+}
+
+impl RebaseSpans for RunArgument {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        match self {
+            Self::Instance(name) => name.rebase_spans(base),
+            Self::Value(expression) => expression.rebase_spans(base),
+        }
+    }
 }
 
 impl RebaseSpans for Run {
@@ -589,7 +649,10 @@ impl RebaseSpans for Expr {
                 }
                 Some(())
             }
-            ExprKind::Integer(_) | ExprKind::Decimal(_) | ExprKind::Boolean(_) => Some(()),
+            ExprKind::Integer(_)
+            | ExprKind::Decimal(_)
+            | ExprKind::Boolean(_)
+            | ExprKind::String(_) => Some(()),
         }
     }
 }
@@ -600,6 +663,9 @@ pub enum ExprKind {
     /// An exact decimal literal such as `0.25`: `mantissa / 10^scale`.
     Decimal(DecimalLiteral),
     Boolean(bool),
+    /// A string literal (DKS-1310): the unescaped text. It is a String value,
+    /// or an ID value where the other side of `==`, `!=`, or `=` is an ID.
+    String(String),
     Path(Path),
     /// Arithmetic negation `-operand`.
     Negate(Box<Expr>),

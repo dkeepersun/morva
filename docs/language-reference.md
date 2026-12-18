@@ -197,7 +197,31 @@ scenario Replay {
 
 run 实参只能绑定 entity，所以"每次金额不同的多次退款"写成多个请求 entity（`r1`、`r2`……），金额在 given 里给出，动作用请求上的 `booked` 标记保证同一请求只记一次。`examples/payin-refund.morva`（DKS-1191）用这种写法表达 PayHub 的代收部分退款：手续费在入账时按当时费率定下（快照，之后改费率不影响），每次退还 `prorate_trunc(手续费, 累计退款, 实收) − 已退`（累计法），几次退完与一次退完相同；对照 finance/v1 的半入口径（`prorate_half_up`）。重复退款、超出实收、已退手续费超过原手续费三条拒绝路径各有一个 scenario，`tests/refund.rs` 检查它们在哪一步被拒。
 
-限制：run 还不能直接传金额等值参数，请求个数要在 scenario 里事先声明。列表聚合见上文"列表"，幂等键见"可执行幂等键"。
+DKS-1311 之后，金额等标量可以直接作为 run 实参传入（见下文"标量 run 实参"），只有需要独立状态的请求才需要请求 entity。列表聚合见上文"列表"，幂等键见"可执行幂等键"。
+
+### 标量 run 实参（DKS-1311）
+
+```morva
+action Refund(o: Order, amount: Money<PHP>, reason: String) {
+  requires amount > 0
+  requires o.refunded + amount <= o.paid
+  effects o.refunded += amount
+}
+
+scenario ThreeRefunds {
+  given o.paid = 1000
+  given o.refunded = 0
+  run Refund(o, 300, "damaged")
+  run Refund(o, 200, "late")
+  expect o.refunded == 500
+}
+```
+
+- action 参数可以是 Integer、Decimal、`Money<CUR>`、Boolean、enum、Date、String 或 ID。run 时按位置给常量：Integer 常量（含负数与常量算术）、Decimal 字面量、`true`/`false`、enum 成员名、`date(y, m, d)`、字符串字面量，规则与 scenario `given` 相同（不合法报 `MORVA3012`）。
+- entity 参数仍只接受实例名；给 entity 参数传常量、或给标量参数传非 enum 成员的名字，报 `MORVA3019`。`List<...>` 参数不能作为 run 参数（`MORVA3009`）。
+- 标量参数在 action 内按参数名读取（`amount`），只读，不进入状态快照。
+- 可执行幂等键把标量实参算作请求指纹的一部分：同键同金额是重放，同键不同金额是冲突。
+- dispatch 参数仍只能是 entity；checked-semantics 协议 v1 不投影标量实参。示例：`examples/refund-amounts.morva`。
 
 ## 4. 表达式
 
@@ -238,9 +262,24 @@ left <= right
 left || right
 ```
 
-比较的两个操作数可以是字面量、路径或算术表达式。以 `(` 开头的谓词默认是谓词分组；若右括号后紧跟算术或比较运算符（如 `(a + b) * c > 0`），该分组按算术操作数解析。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、字符串字面量、除内建函数外的调用表达式或集合；不要根据未来预期自行扩展 grammar。
+比较的两个操作数可以是字面量、路径或算术表达式。以 `(` 开头的谓词默认是谓词分组；若右括号后紧跟算术或比较运算符（如 `(a + b) * c > 0`），该分组按算术操作数解析。谓词层递归组合限于取反、括号与析取，优先级从高到低为：比较 > `!` > `||`——`!order.status == Pending` 等价于 `!(order.status == Pending)`，`!a || b` 等价于 `(!a) || b`；连续 `||` 左结合。括号把内部内容作为一个完整 Boolean predicate，可覆盖默认优先级，多余但平衡的嵌套括号不改变结果；连续 `!` 允许任意深度。`!` 只作为谓词取反操作符，`!=` 的词法与语义完全不变；单个 `|` 不是操作符，注释不能把 `||` 拆成两半（`MORVA1025`）。空括号报 `MORVA1013`，未闭合括号报 `MORVA1026`。没有 `&&`（合取用多条子句表达）、除内建函数外的调用表达式或集合；不要根据未来预期自行扩展 grammar。
 
 谓词必须产生 Boolean，`!` 的操作数与 `||` 的两侧同样必须各自产生 Boolean（否则 `MORVA2013`）；即使左侧是常量 `true`，右侧仍会被完整静态检查。模拟时 `||` 从左到右确定短路求值：左侧为 `true` 时不读取右侧运行时状态，左侧为 `false` 时右侧未初始化读取按原契约失败并指向真正被求值的右侧路径。`==/!=` 要求两侧是同一 canonical 标量或同一 enum；`<`、`<=`、`>`、`>=` 只接受 Integer、Decimal 或同币种 Money。非负 Integer 字面量在明确的 Decimal 比较或赋值上下文中是精确 Decimal 常量，例如 `balance >= 0` 和 `effects account.balance = 0` 合法；Integer 路径与 Decimal 路径之间没有隐式转换。Entity 只能作为字段路径中间类型，不能整体比较或赋值。
+
+### 字符串（DKS-1310）
+
+```morva
+requires r.role == "admin" || r.merchant == r.owner
+requires r.channel != "blocked"
+effects r.reason = "granted"
+```
+
+- 字符串字面量写在双引号内、必须同一行闭合（`MORVA1030`），内容可以是任意 UTF-8；转义只有 `\"`、`\\`、`\n`、`\t`（其他 `MORVA1031`）。
+- 类型为 `String`；在另一侧是 `ID` 的 `==`、`!=` 或 `=` 中，字面量表示该 ID。`String` 路径与 `ID` 路径之间不互通（`MORVA2014`）。
+- 只支持 `==`、`!=` 与 `=` 赋值；大小比较报 `MORVA2015`，`+=`/`-=` 报 `MORVA2017`，与 Integer 等其他类型比较报 `MORVA2014`。没有拼接、子串或大小写函数。
+- scenario 中 String/ID 字段用字符串字面量给值（`given r.role = "admin"`），`expect` 可以直接比较。模拟按精确文本比较。
+- 明显矛盾检查把字符串当作精确事实，例如同一路径先后要求 `== "a"` 与 `== "b"` 报 `MORVA2018`。
+- 示例：`examples/merchant-authorize.morva`。
 
 ### 明显矛盾检查
 
@@ -303,6 +342,28 @@ implementation_hint {
 
 Line soft item 从行首白名单 keyword 延续到逻辑换行或 action `}`，其中再次出现白名单词不会产生额外 warning。每个 `implementation_hint` block（包括嵌套 block）是一个 item；block 闭合后同一逻辑行不得继续出现其他 action item，否则解析失败（`MORVA1018`）。
 
+### 不透明规则 opaque（DKS-1309）
+
+```morva
+action ComputeTax(order: Order) {
+  requires order.total > 0
+  ensures order.tax >= 0
+  opaque "税率按属地规则表计算，不在模型内求解" {
+    hint: tax_engine
+  }
+}
+```
+
+`opaque` 用来**显式承认**一条业务规则不在模型内表达（例如外部规则表、第三方引擎），而不是把它悄悄塞进 `policy` 或省略。语义（见[演进决策](language-evolution-policy.md)第 5.2 节）：
+
+- 后面必须跟一个非空字符串理由（否则 `MORVA1032`），可选的 `{ ... }` 正文与 `implementation_hint` 一样被跳过，不进入求值。
+- 包裹它的 `requires`/`ensures`/`invariant`/`effects` 照常检查。
+- `check` 对每条 opaque 报 `MORVA5003` warning（关键声明），`--strict` 下变为 error；`inspect` 在未建模摘要里单列 `opaque rules`，JSON 给出 `opaque_rule_count` 与每条的理由和位置。
+- 任何 run 到含 opaque 的 action（包括作为 dispatch 候选）的 scenario，在任何模式下都以 `MORVA4005` 失败，不会给出 PASS。不运行该 action 的 scenario 不受影响。
+- opaque 不是"还没实现的语法"的倾倒场：能用现有语法写出的规则不应写成 opaque。
+
+字符串理由支持任意 UTF-8 文本，转义只有 `\"`、`\\`、`\n`、`\t`（其他转义 `MORVA1031`），必须在同一行闭合（`MORVA1030`）。
+
 ## 7. 名称规则
 
 - 声明、字段、参数和 enum member 在各自检查范围内必须唯一。
@@ -329,7 +390,7 @@ Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使�
 
 ## 9. 不受支持的语法/语义
 
-当前不支持 String/ID 字面量、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
+当前不支持字符串的大小比较与拼接等操作、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
 
 ## 10. 稳定性说明
 

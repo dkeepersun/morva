@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 5;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -109,9 +109,9 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Critical,
         ),
         item(
-            "String and ID fields",
-            SupportLevel::Checked,
-            Criticality::Advisory,
+            "String and ID fields with string literals (== and != only)",
+            SupportLevel::Executable,
+            Criticality::Critical,
         ),
         item(
             "compatibility container (contents still checked)",
@@ -119,6 +119,16 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Advisory,
         ),
     ];
+    items.push(item(
+        "scalar run arguments (constants for Integer, Decimal, Money, Boolean, enum, Date, String, ID parameters)",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
+    items.push(item(
+        "opaque rule (always reported; scenarios running it fail as not simulatable)",
+        SupportLevel::Parsed,
+        Criticality::Critical,
+    ));
     for kind in SoftBehaviorKind::ALL {
         items.push(item(
             match kind {
@@ -148,6 +158,7 @@ pub fn capabilities() -> CapabilityInventory {
             "path reference",
             "Integer literal",
             "Boolean literal",
+            "string literal (one line; \\\" \\\\ \\n \\t escapes)",
             "binary comparison",
             "Boolean negation",
             "grouped predicate",
@@ -170,6 +181,7 @@ pub fn capabilities() -> CapabilityInventory {
             "Integer",
             "Decimal",
             "Boolean",
+            "String",
             "enum member",
             "instance list",
         ],
@@ -186,6 +198,7 @@ pub fn capabilities() -> CapabilityInventory {
             "Decimal",
             "Money",
             "Date",
+            "String",
             "List",
         ],
         simulation_phases: SimulationPhase::ALL.map(SimulationPhase::as_str).to_vec(),
@@ -197,7 +210,6 @@ pub fn capabilities() -> CapabilityInventory {
             "division operator '/' (use div_* or prorate_* with an explicit rounding mode)",
             "implicit numeric or currency conversion",
             "Decimal-valued division (div_* and prorate_* return Integer or Money)",
-            "String literals",
             "collections other than List<Entity>; list writes in effects; grouping keys as values",
             "optional fields",
             "quantifiers",
@@ -206,7 +218,6 @@ pub fn capabilities() -> CapabilityInventory {
             "checked-semantics protocol projection of dispatch and multi-run scenarios",
             "module scoping and qualified names",
             "state machine semantics for lifecycle",
-            "machine-readable output formats",
         ],
     }
 }
