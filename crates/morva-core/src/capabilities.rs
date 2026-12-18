@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 5;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -206,7 +206,7 @@ pub fn capabilities() -> CapabilityInventory {
             "checked-semantics protocol projection of dispatch and multi-run scenarios",
             "module scoping and qualified names",
             "state machine semantics for lifecycle",
-            "machine-readable output formats",
+            "run arguments other than entity instances",
         ],
     }
 }

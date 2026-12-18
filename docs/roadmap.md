@@ -25,9 +25,26 @@ contradiction checks.
 - [x] read-only AI integration: the std-only `morva-mcp` stdio server (capability resource + in-memory check/parse/inspect/simulate tools)
 - [x] governance: pinned toolchain and verified MSRV 1.85, fact-frozen evolution policy, and a repeatable NFR-04 scale/trend baseline
 
+## Finance increments (2026-12, Linear DKS-1186..1199)
+
+- [x] attempted trace kept apart from committed state; strict mode for unexecuted critical declarations
+- [x] exact `Money<CUR>`/Decimal, `+ - *`, negative constants, explicitly rounded division (`div_*`, `prorate_*`)
+- [x] `List<Entity>` with `sum`/`count`/`where`; `Date` and `business_date`
+- [x] multi-run scenarios, per-step expects, `dispatch`; executable `idempotency key`
+
+Known conflict: variable × variable products and variable divisors in `div_*`/`prorate_*`
+cross the frozen non-linear red line in the evolution policy; awaiting a human decision.
+
+## Next (Linear tickets)
+
+- [ ] DKS-1309 `opaque` escape hatch, honestly unsimulatable
+- [ ] DKS-1310 String literals with equality
+- [ ] DKS-1311 scalar run arguments
+
 ## After the core is stable
 
-- L2 linear arithmetic with the missing literal kinds (Decimal, negative, String), landing together with the non-linear red line enforcement — needs its own approved spec
+- module scoping, qualified names, and import
+- checked-semantics projection of dispatch and multi-run scenarios
 - `lifecycle` state-machine semantics
 - Tree-sitter grammar and syntax highlighting
 - LSP diagnostics, navigation, and completion
