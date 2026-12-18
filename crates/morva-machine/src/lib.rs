@@ -729,6 +729,7 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     let mut unmodeled_containers = Vec::new();
     let mut unmodeled_behaviors = Vec::new();
     let mut unmodeled_opaque = Vec::new();
+    let mut non_linear = Vec::new();
     let mut diagnostics = Vec::new();
     let mut push_notice = |kind: &NoticeKind, name: &str, text: &str, span: Span| {
         let entry_location = source_location(name, text, span);
@@ -750,6 +751,10 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
             NoticeKind::OpaqueRule { action, reason } => unmodeled_opaque.push(Json::Object(vec![
                 ("action", Json::string(action)),
                 ("reason", Json::string(reason)),
+                ("location", entry_location),
+            ])),
+            NoticeKind::NonLinearArithmetic { owner } => non_linear.push(Json::Object(vec![
+                ("owner", Json::string(owner)),
                 ("location", entry_location),
             ])),
         }
@@ -920,9 +925,17 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     let container_count = unmodeled_containers.len() as u64;
     let behavior_count = unmodeled_behaviors.len() as u64;
     let opaque_count = unmodeled_opaque.len() as u64;
+    let non_linear_count = non_linear.len() as u64;
     let summary = Json::Object(vec![
         ("system", Json::string(system)),
         ("modeled", modeled),
+        (
+            "non_linear_arithmetic",
+            Json::Object(vec![
+                ("count", Json::UInt(non_linear_count)),
+                ("items", Json::Array(non_linear)),
+            ]),
+        ),
         (
             "unmodeled",
             Json::Object(vec![

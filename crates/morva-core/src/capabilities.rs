@@ -125,6 +125,11 @@ fn construct_support() -> Vec<ConstructSupport> {
         Criticality::Critical,
     ));
     items.push(item(
+        "non-linear arithmetic (variable products and divisors; simulated, never statically solved, MORVA5004)",
+        SupportLevel::Executable,
+        Criticality::Advisory,
+    ));
+    items.push(item(
         "opaque rule (always reported; scenarios running it fail as not simulatable)",
         SupportLevel::Parsed,
         Criticality::Critical,

@@ -32,8 +32,8 @@ contradiction checks.
 - [x] `List<Entity>` with `sum`/`count`/`where`; `Date` and `business_date`
 - [x] multi-run scenarios, per-step expects, `dispatch`; executable `idempotency key`
 
-Known conflict: variable × variable products and variable divisors in `div_*`/`prorate_*`
-cross the frozen non-linear red line in the evolution policy; awaiting a human decision.
+Non-linear red line revised (DKS-1312, human-approved 2026-12-18): variable products and
+variable divisors are simulated exactly but never enter static solving; `MORVA5004` reports them.
 
 ## Next (Linear tickets)
 

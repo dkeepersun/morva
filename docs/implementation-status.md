@@ -51,7 +51,7 @@
 
 当前 checker 已区分 canonical builtin family，并检查现有谓词、比较、算术和 effect 类型（含币种）。它仍不是完整类型系统：没有通用推断或隐式转换、`&&` 操作符、Entity 整体值、数据流分析或形式化证明。
 
-**与演进决策的已知冲突：** DKS-1189 允许「变量 × 变量」（如 `o.fee * o.first_bp`）和变量除数的 `div_*`/`prorate_*`，这越过了 [语言演进决策](language-evolution-policy.md) 第 4.2 节冻结的非线性算术红线，且没有专属诊断码。矛盾检查当前不对算术求解，所以"无误报"承诺事实上仍成立；但按该文第 9 节，冲突本身是缺陷，需人工裁决是修订红线还是收紧实现。
+**非线性算术（DKS-1312）：** 「变量 × 变量」（如 `o.fee * o.first_bp`）和变量除数的 `div_*`/`prorate_*` 可精确模拟，但永不进入静态矛盾求解；`check` 对每个这样的表达式报 advisory `MORVA5004`（`--strict` 也不阻断），`inspect` 单独计数。这是 2026-12-18 经人工批准修订后的 [语言演进决策](language-evolution-policy.md) 第 4.2 节。
 
 明显矛盾检查以 True/False/Unknown 三态保守求值谓词公式（literal、精确比较、`!`、`||`、括号），事实仍限于 Boolean、Integer、enum 与 Decimal-context Integer 精确字面量；只有顶层平凡精确比较贡献事实，`!`/`||` 分支内事实不外泄。它不做公式分配、完整 SAT、有序区间求解、entity invariant 参数实例化、scenario/action 内联、未写路径跨阶段推理或 compound effect 折叠；非字面量写入和 compound effect 会把相应最终值降为 Unknown。
 

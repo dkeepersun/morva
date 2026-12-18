@@ -1,4 +1,7 @@
-use crate::{Declaration, Diagnostic, Document, SoftBehaviorKind, Span};
+use crate::{
+    BuiltinFunction, ClauseExpression, Declaration, Diagnostic, Document, Expr, ExprKind,
+    SoftBehaviorKind, Span,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -16,6 +19,14 @@ pub enum NoticeKind {
         action: String,
         reason: String,
     },
+    /// A product of two non-constant operands, or a division whose divisor is
+    /// not a constant (DKS-1312). Simulation evaluates it exactly; static
+    /// contradiction solving never reasons about it. This is a permanent
+    /// language boundary, not a missing feature.
+    NonLinearArithmetic {
+        /// The declaration that holds the expression.
+        owner: String,
+    },
 }
 
 impl NoticeKind {
@@ -23,7 +34,16 @@ impl NoticeKind {
     /// emitted for something that is only parsed: it is neither validated nor
     /// executed by simulation.
     pub fn support(&self) -> SupportLevel {
-        SupportLevel::Parsed
+        match self {
+            Self::NonLinearArithmetic { .. } => SupportLevel::Executable,
+            _ => SupportLevel::Parsed,
+        }
+    }
+
+    /// True for constructs that are absent from the model, as opposed to
+    /// modeled constructs that only static solving leaves out.
+    pub fn is_unmodeled(&self) -> bool {
+        !matches!(self, Self::NonLinearArithmetic { .. })
     }
 
     /// Whether ignoring the construct can make a model look safer than it is.
@@ -34,7 +54,9 @@ impl NoticeKind {
     /// An opaque rule is a business rule outside the model, so it is critical.
     pub fn criticality(&self) -> Criticality {
         match self {
-            Self::CompatibilityContainer { .. } => Criticality::Advisory,
+            Self::CompatibilityContainer { .. } | Self::NonLinearArithmetic { .. } => {
+                Criticality::Advisory
+            }
             Self::OpaqueRule { .. } => Criticality::Critical,
             Self::ActionSoftBehavior { behavior, .. } => {
                 if behavior.is_critical() {
@@ -223,6 +245,15 @@ fn collect_notices(declarations: &[Declaration], notices: &mut Vec<Notice>) {
                     },
                 });
             }
+            for clause in &action.clauses {
+                for expression in &clause.expressions {
+                    let expression = match expression {
+                        ClauseExpression::Predicate(expression) => expression,
+                        ClauseExpression::Assignment(assignment) => &assignment.value,
+                    };
+                    collect_non_linear(expression, &action.name.text, notices);
+                }
+            }
             for rule in &action.opaque_rules {
                 notices.push(Notice {
                     code: "MORVA5003",
@@ -238,6 +269,86 @@ fn collect_notices(declarations: &[Declaration], notices: &mut Vec<Notice>) {
                 });
             }
         }
+        if let Declaration::Entity(entity) = declaration {
+            for invariant in &entity.invariants {
+                collect_non_linear(invariant, &entity.name.text, notices);
+            }
+        }
         collect_notices(declaration.declarations(), notices);
+    }
+}
+
+/// An expression whose value does not depend on state: Integer and Decimal
+/// literals combined by negation and `+ - *`.
+fn is_constant(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Integer(_) | ExprKind::Decimal(_) => true,
+        ExprKind::Negate(operand) => is_constant(operand),
+        ExprKind::Arithmetic { left, right, .. } => is_constant(left) && is_constant(right),
+        _ => false,
+    }
+}
+
+fn is_non_linear(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Arithmetic {
+            left,
+            operator: crate::ArithmeticOperator::Multiply,
+            right,
+        } => !is_constant(left) && !is_constant(right),
+        ExprKind::Call {
+            function,
+            arguments,
+        } => match BuiltinFunction::from_name(&function.text) {
+            Some(BuiltinFunction::Divide(_)) => arguments
+                .get(1)
+                .is_some_and(|divisor| !is_constant(divisor)),
+            Some(BuiltinFunction::Prorate(_)) => {
+                arguments.get(2).is_some_and(|whole| !is_constant(whole))
+                    || (arguments.len() == 3
+                        && !is_constant(&arguments[0])
+                        && !is_constant(&arguments[1]))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_non_linear(expression: &Expr, owner: &str, notices: &mut Vec<Notice>) {
+    if is_non_linear(expression) {
+        notices.push(Notice {
+            code: "MORVA5004",
+            message: "non-linear arithmetic (a product of two variables or a variable divisor) is simulated exactly but never enters static contradiction solving; this is a permanent language boundary".to_owned(),
+            span: expression.span,
+            kind: NoticeKind::NonLinearArithmetic {
+                owner: owner.to_owned(),
+            },
+        });
+    }
+    match &expression.kind {
+        ExprKind::Negate(operand) | ExprKind::Not(operand) => {
+            collect_non_linear(operand, owner, notices)
+        }
+        ExprKind::Arithmetic { left, right, .. }
+        | ExprKind::Binary { left, right, .. }
+        | ExprKind::Or { left, right } => {
+            collect_non_linear(left, owner, notices);
+            collect_non_linear(right, owner, notices);
+        }
+        ExprKind::Call { arguments, .. } => {
+            for argument in arguments {
+                collect_non_linear(argument, owner, notices);
+            }
+        }
+        ExprKind::Aggregate { filters, value, .. } => {
+            for filter in filters {
+                collect_non_linear(filter, owner, notices);
+            }
+            if let Some(value) = value {
+                collect_non_linear(value, owner, notices);
+            }
+        }
+        _ => {}
     }
 }
