@@ -183,7 +183,7 @@ fn the_capability_resource_serves_the_core_inventory_deterministically() {
     assert!(text.contains("\"declarations\": [\n      \"system\","));
     assert!(text.contains("\"soft_behaviors\": [\n      \"atomic\","));
     assert!(text.contains("\"unsupported\": ["));
-    assert!(text.contains("\"version\": 7"));
+    assert!(text.contains("\"version\": 8"));
 }
 
 fn payload_of_resource(line: &str) -> String {
@@ -202,6 +202,7 @@ fn tools_list_names_the_four_read_only_tools() {
         "morva_parse",
         "morva_inspect",
         "morva_simulate",
+        "morva_prove",
     ] {
         assert!(
             response.contains(&format!("\"name\":\"{tool}\"")),
@@ -435,4 +436,16 @@ fn strict_must_be_a_boolean_on_check_or_simulate() {
     let (lines, _) = session(&[INITIALIZE, &wrong_type, &wrong_tool]);
     assert!(lines[1].contains("-32602"), "{}", lines[1]);
     assert!(lines[2].contains("-32602"), "{}", lines[2]);
+}
+
+#[test]
+fn morva_prove_returns_verdicts_and_a_counterexample() {
+    let source = "system Shop {\n  entity Item {\n    a: Integer\n    invariant a >= 0\n  }\n  action Take(i: Item) {\n    effects i.a -= 1\n  }\n  action Add(i: Item) {\n    effects i.a += 1\n  }\n}\n";
+    let call = tool_call(2, "morva_prove", &[("m.morva", source)], None);
+    let (lines, _) = session(&[INITIALIZE, &call]);
+    let payload = payload_of(&lines[1]);
+    assert!(payload.contains("\"command\": \"prove\""), "{payload}");
+    assert!(payload.contains("\"success\": false"));
+    assert!(payload.contains("\"verdict\": \"counterexample\""));
+    assert!(payload.contains("\"verdict\": \"proved\""));
 }

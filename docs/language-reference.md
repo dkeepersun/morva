@@ -346,7 +346,13 @@ effects r.reason = "granted"
 
 引用和类型检查成功后，checker 会保守识别 action 中无需符号执行即可确定的矛盾。谓词公式（literal、精确比较、`!`、`||`、括号的任意嵌套）按 True/False/Unknown 三态求值：整个公式可证明为 False 时才报告——常量恒假形式（如 `false || false`、`!(true)`）报 "predicate is always false"，由本组更早的精确事实证伪的公式报既有 constraint-conflict 消息，span 覆盖责任公式。析取任一分支可证明为 True 则整体不报告；任何分支为 Unknown 且无分支使公式确定为 False 时保持 Unknown。只有顶层平凡 `==`/`!=` 精确比较把事实加入本组事实集；`!` 或 `||` 分支内部的事实不外泄。`requires + action invariant` 形成前态事实组，`action invariant + ensures` 形成独立的后态事实组；合法的前后状态变化不会被合并。后置公式还会针对最终已知直接字面量 `=` effect 求值，可证明为 False 时报 `MORVA2019`。
 
-Effects 仍按源码顺序解释。每个路径最后一次直接字面量 `=` 可形成已知最终值；非字面量 `=` 或 `+=/-=` 会把该路径降为未知，后续直接字面量 `=` 可以恢复已知。含 `!` 的谓词当前不参与矛盾事实推导。当前不做有序区间求解、entity invariant 参数实例化、scenario/action 内联、未写路径跨阶段推理或 compound effect 折叠，因此未报告不代表已证明可满足。
+Effects 仍按源码顺序解释。每个路径最后一次直接字面量 `=` 可形成已知最终值；非字面量 `=` 或 `+=/-=` 会把该路径降为未知，后续直接字面量 `=` 可以恢复已知。精确事实没有发现矛盾时，再对同一组谓词做区间与线性推理（DKS-1642）：`amount > 100` 与 `amount < 50`、`a + b == 10` 与 `a > 6`、`b > 6`、穷尽 enum 全部成员的 `!=`，都报 `MORVA2018`，消息列出参与矛盾的路径。同一 entity 的 invariants 互相矛盾也会报。非线性算术、列表聚合与量词不提供任何事实。
+
+当前不做 entity invariant 参数实例化、scenario/action 内联、未写路径跨阶段推理或 compound effect 折叠，因此未报告不代表已证明可满足。
+
+### 单步证明（DKS-1643）
+
+`morva prove <file-or-directory> [action]` 对 action 的每条 entity invariant、action invariant、`ensures` 和 lifecycle 写入给出 `PROVED`、`COUNTEREXAMPLE`、`UNKNOWN` 或 `UNREACHABLE`。它只覆盖执行一次动作，不覆盖多步可达性与并发。各结论的确切含义、前提和可推理的写法见 [静态推理与单步证明](proofs.md)。未知或有歧义的 action 名报 `MORVA4006`。示例：`examples/wallet-debit.morva`。
 
 ## 5. 兼容容器
 

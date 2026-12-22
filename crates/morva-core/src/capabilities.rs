@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 7;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -140,6 +140,16 @@ fn construct_support() -> Vec<ConstructSupport> {
         Criticality::Advisory,
     ));
     items.push(item(
+        "range and linear conflicts between predicates of one state (MORVA2018)",
+        SupportLevel::Checked,
+        Criticality::Advisory,
+    ));
+    items.push(item(
+        "one-step proof of invariants, ensures, and lifecycles (morva prove)",
+        SupportLevel::Checked,
+        Criticality::Advisory,
+    ));
+    items.push(item(
         "opaque rule (always reported; scenarios running it fail as not simulatable)",
         SupportLevel::Parsed,
         Criticality::Critical,
@@ -222,6 +232,7 @@ pub fn capabilities() -> CapabilityInventory {
         soft_behaviors: SoftBehaviorKind::ALL.map(SoftBehaviorKind::as_str).to_vec(),
         construct_support: construct_support(),
         unsupported: vec![
+            "proofs over several steps, reachability, or concurrent runs",
             "logical 'and' operator (use multiple clauses)",
             "division operator '/' (use div_* or prorate_* with an explicit rounding mode)",
             "implicit numeric or currency conversion",

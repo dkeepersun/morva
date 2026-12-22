@@ -8,9 +8,10 @@ use morva_core::json::Json;
 use morva_core::protocol::{ProtocolBuildError, ResultStatus, checked_semantics_single_file};
 use morva_core::{
     Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
-    Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project,
-    ProjectDiagnostic, ProjectFinding, RunArgument, Scenario, ScenarioItem, SimulationReport, Span,
-    analyze, check, parse, simulate_with_mode,
+    Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Obligation,
+    ObligationKind, Project, ProjectDiagnostic, ProjectFinding, RunArgument, Scenario,
+    ScenarioItem, SimulationReport, Span, Verdict, analyze, check, parse, prove,
+    simulate_with_mode,
 };
 use morva_machine::{MachineModel, NamedSource};
 
@@ -66,6 +67,13 @@ fn main() -> ExitCode {
         ([command, path], _) if command == "export" => run_export(path),
         ([command, path, scenario], OutputFormat::Human) if command == "simulate" => {
             run_simulation(path, scenario, mode)
+        }
+        ([command, path, action @ ..], _) if command == "prove" && action.len() <= 1 => {
+            let action = action.first().map(String::as_str);
+            match format {
+                OutputFormat::Human => run_prove(path, action),
+                OutputFormat::Json => run_prove_json(path, action),
+            }
         }
         ([command, path], OutputFormat::Json) if command == "check" => run_check_json(path, mode),
         ([command, path], OutputFormat::Json) if command == "parse" => run_parse_json(path),
@@ -293,13 +301,19 @@ fn run_simulation_json(path: &str, scenario: &str, mode: CheckMode) -> ExitCode 
         Err(failure) => return load_failure_machine("simulate", failure),
     };
     let names = model_names(&model);
-    match morva_machine::simulate_report_with_mode(&machine_model(&model, &names), scenario, mode) {
+    let outcome =
+        morva_machine::simulate_report_with_mode(&machine_model(&model, &names), scenario, mode);
+    machine_report_exit("simulate", outcome)
+}
+
+fn machine_report_exit(command: &str, outcome: morva_machine::SimulateOutcome) -> ExitCode {
+    match outcome {
         morva_machine::SimulateOutcome::Selection(item) => {
-            machine_diagnostics_exit("simulate", false, vec![item])
+            machine_diagnostics_exit(command, false, vec![item])
         }
         morva_machine::SimulateOutcome::Report { success, report } => {
             emit_machine(&morva_machine::envelope(
-                "simulate",
+                command,
                 success,
                 vec![("diagnostics", Json::Array(Vec::new())), ("report", report)],
             ));
@@ -307,6 +321,93 @@ fn run_simulation_json(path: &str, scenario: &str, mode: CheckMode) -> ExitCode 
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run_prove_json(path: &str, action: Option<&str>) -> ExitCode {
+    let model = match load_checked_model(path) {
+        Ok(model) => model,
+        Err(failure) => return load_failure_machine("prove", failure),
+    };
+    let names = model_names(&model);
+    let outcome = morva_machine::prove_report(&machine_model(&model, &names), action);
+    machine_report_exit("prove", outcome)
+}
+
+/// Exits 0 only when every obligation is proved.
+fn run_prove(path: &str, action: Option<&str>) -> ExitCode {
+    let model = match load_checked_model(path) {
+        Ok(model) => model,
+        Err(failure) => return failure.exit_human(),
+    };
+    let report = match prove(model.document(), action) {
+        Ok(report) => report,
+        Err(diagnostic) => {
+            model.render_virtual_diagnostics(&[diagnostic]);
+            return ExitCode::FAILURE;
+        }
+    };
+    for item in &report.actions {
+        println!("action: {}", item.action);
+        if item.obligations.is_empty() {
+            println!("  nothing to prove");
+        }
+        for obligation in &item.obligations {
+            print_obligation(&model, obligation);
+        }
+    }
+    println!(
+        "result: {} proved, {} counterexample, {} unknown, {} unreachable",
+        report.count("proved"),
+        report.count("counterexample"),
+        report.count("unknown"),
+        report.count("unreachable"),
+    );
+    if report.succeeded() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_obligation(model: &LoadedModel, obligation: &Obligation) {
+    let (path, source, span) = model.local_source(obligation.span);
+    let (line, column, _) = location(source, span.start);
+    let rule = match &obligation.kind {
+        ObligationKind::EntityInvariant { parameter, entity } => {
+            format!("invariant of {parameter}: {entity}")
+        }
+        ObligationKind::ActionInvariant => "action invariant".to_owned(),
+        ObligationKind::Ensures => "ensures".to_owned(),
+        ObligationKind::Lifecycle { name, path } => format!("lifecycle {name} on {path}"),
+    };
+    println!(
+        "  {}: {rule} ({}:{line}:{column})",
+        obligation.verdict.as_str().to_uppercase(),
+        safe_path(&path.to_string_lossy()),
+    );
+    match &obligation.verdict {
+        Verdict::Proved => {}
+        Verdict::Unreachable => println!("    no valid state passes requires"),
+        Verdict::Unknown { reasons } => {
+            for reason in reasons {
+                println!("    {reason}");
+            }
+        }
+        Verdict::Counterexample(found) => {
+            println!("    before:");
+            for (path, value) in &found.state {
+                println!("      {path}: {value}");
+            }
+            println!("    changes:");
+            for change in &found.changes {
+                let before = change
+                    .before
+                    .as_ref()
+                    .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
+                println!("      {}: {before} -> {}", change.path, change.after);
             }
         }
     }
@@ -418,6 +519,22 @@ impl LoadedModel {
         match self {
             Self::Single { document, .. } => document,
             Self::Project { project, .. } => project.document(),
+        }
+    }
+
+    /// The source file, its text, and the file-local form of `span`.
+    fn local_source(&self, span: Span) -> (&Path, &str, Span) {
+        match self {
+            Self::Single { source, .. } => (&source.path, &source.source, span),
+            Self::Project {
+                sources, project, ..
+            } => {
+                let location = project
+                    .locate_virtual_span(span)
+                    .expect("core project span maps to a source");
+                let source = &sources[location.source_id.0];
+                (&source.path, &source.source, location.local_span)
+            }
         }
     }
 
@@ -1644,6 +1761,6 @@ fn print_capabilities() {
 
 fn help() {
     println!(
-        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva export <file>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
+        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva prove [--format json] <file-or-directory> [action]\n  morva export <file>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
     );
 }

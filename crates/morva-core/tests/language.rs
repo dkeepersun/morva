@@ -1242,7 +1242,6 @@ fn literal_fact_analysis_preserves_legal_and_unknown_transitions() {
     requires item.state == Ready
     requires item.state == Ready
     requires item.other != Ready
-    requires item.other != Done
     effects item.state = Done
     ensures item.state == Done
   }
@@ -2150,9 +2149,21 @@ fn nested_boolean_contradictions_use_conservative_three_valued_evaluation() {
 fn disjunction_branch_facts_do_not_leak_into_the_group_fact_set() {
     // 'value == 1 || value == 2' proves neither branch, so a later exact
     // fact must not conflict with either branch value.
+    for value in ["1", "2"] {
+        let source = format!(
+            "system Shop {{\n  entity Order {{ value: Integer }}\n  action Save(order: Order) {{\n    requires order.value == 1 || order.value == 2\n    requires order.value == {value}\n  }}\n}}\n"
+        );
+        assert!(
+            check(&parse(&source).expect("parses")).is_empty(),
+            "{value}"
+        );
+    }
+
+    // A value outside both branches is a real conflict (DKS-1642).
     let source = "system Shop {\n  entity Order { value: Integer }\n  action Save(order: Order) {\n    requires order.value == 1 || order.value == 2\n    requires order.value == 3\n  }\n}\n";
-    let document = parse(source).expect("parses");
-    assert!(check(&document).is_empty());
+    let diagnostics = check(&parse(source).expect("parses"));
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].code, "MORVA2018");
 
     // But the disjunction itself is still evaluated against earlier facts:
     // with value == 3 known first, both branches are provably false.

@@ -289,7 +289,7 @@ fn is_constant(expression: &Expr) -> bool {
     }
 }
 
-fn is_non_linear(expression: &Expr) -> bool {
+pub(crate) fn is_non_linear(expression: &Expr) -> bool {
     match &expression.kind {
         ExprKind::Arithmetic {
             left,

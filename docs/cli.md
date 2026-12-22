@@ -9,6 +9,7 @@ morva check [--strict] <file-or-directory>  Parse and run current semantic check
 morva parse <file-or-directory>  Print declarations, enum members, fields, parameters, and clauses
 morva inspect <file-or-directory>  Print a stable text summary of the semantic model
 morva simulate [--strict] <file-or-directory> <scenario>  Run one checked scenario in memory
+morva prove <file-or-directory> [action]  Prove or refute each rule for one step of every action
 morva export <file>  Print the checked-semantics protocol document (always JSON)
 morva capabilities  Print the authoritative capability inventory
 morva help          Show concise usage
@@ -29,6 +30,14 @@ valid, the complete checked model with resolved names and types. An invalid mode
 still prints a document with its findings and exits `1`. A directory is a usage
 error, because the protocol covers single files. `--format json` is accepted and
 changes nothing. Only the file name enters the document, never its path.
+
+`prove` prints one verdict per rule of each action (entity invariants, action
+invariants, `ensures`, lifecycle writes): `PROVED`, `COUNTEREXAMPLE` with the
+replayed input and writes, `UNKNOWN` with reasons, or `UNREACHABLE`. It exits `0`
+only when every rule is proved. With `--format json` the `report` carries
+`summary` counts and `actions[].obligations[]` (`kind`, `location`, `verdict`,
+`reasons`, `counterexample`). An unknown or ambiguous action name is
+`MORVA4006`. See [proofs.md](proofs.md) for what each verdict claims.
 
 `simulate` takes a qualified scenario name (`Payouts.Replay`) or a short name that
 is unique in the whole system. `inspect` lists names in qualified form.
@@ -101,7 +110,7 @@ Notice diagnostics in `check --format json` always carry `support`,
 notice, in which case `severity` is `error`, `reason` is
 `critical_declaration_not_executed`, and `success` is `false`. The
 `capabilities` payload adds `support_levels` and `construct_support`
-(`construct`, `level`, `criticality`); the inventory version is `7`.
+(`construct`, `level`, `criticality`); the inventory version is `8`.
 
 
 All commands accept `--format json`. Machine output writes exactly one

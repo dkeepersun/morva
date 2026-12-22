@@ -1,0 +1,37 @@
+// DKS-1643: `morva prove examples/wallet-debit.morva` proves both balance
+// rules for every amount, not only for the scenario below. Remove any
+// `requires` on an amount or the balance and it answers with a counterexample.
+system WalletDebit {
+  entity Account {
+    available: Money<PHP>
+    frozen: Money<PHP>
+    blocked: Boolean
+    daily_used: Money<PHP>
+    daily_limit: Money<PHP>
+    invariant available >= 0
+    invariant frozen >= 0
+  }
+
+  action Freeze(a: Account, amount: Money<PHP>, fee: Money<PHP>) {
+    requires a.blocked == false
+    requires amount > 0
+    requires fee >= 0
+    requires a.available >= amount + fee
+    requires a.daily_used + amount <= a.daily_limit
+    effects a.available -= amount + fee
+    effects a.frozen += amount + fee
+    effects a.daily_used += amount
+    ensures a.daily_used <= a.daily_limit
+  }
+
+  scenario FreezeOnce {
+    given a.available = 100
+    given a.frozen = 0
+    given a.blocked = false
+    given a.daily_used = 0
+    given a.daily_limit = 1000
+    run Freeze(a, 70, 2)
+    expect a.available == 28
+    expect a.frozen == 72
+  }
+}

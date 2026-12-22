@@ -8,9 +8,9 @@
 use morva_core::json::Json;
 use morva_core::{
     AnalysisFinding, Assignment, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
-    Expr, ExprKind, Notice, NoticeKind, Path, Project, ProjectDiagnostic, ProjectFinding,
-    RunArgument, STRICT_BLOCKING_REASON, ScenarioItem, SimulationPhase, Span, SupportLevel, Value,
-    analyze, simulate_with_mode,
+    Expr, ExprKind, Notice, NoticeKind, Obligation, ObligationKind, Path, Project,
+    ProjectDiagnostic, ProjectFinding, RunArgument, STRICT_BLOCKING_REASON, ScenarioItem,
+    SimulationPhase, Span, SupportLevel, Value, Verdict, analyze, simulate_with_mode,
 };
 
 pub const MACHINE_PROTOCOL: &str = "morva.cli";
@@ -1087,10 +1087,12 @@ fn collect_lifecycles<'a>(
     }
 }
 
+/// The result of `simulate` or `prove`.
 pub enum SimulateOutcome {
-    /// The scenario could not be selected; carries one machine diagnostic.
+    /// The scenario or action could not be selected; carries one machine
+    /// diagnostic.
     Selection(Json),
-    /// The simulation ran; the report may still describe a failed phase.
+    /// The command ran; the report may still describe a failure.
     Report { success: bool, report: Json },
 }
 
@@ -1136,36 +1138,6 @@ pub fn simulate_report_with_mode(
                     Json::Object(vec![
                         ("phase", Json::string(phase.as_str())),
                         ("status", Json::string(status)),
-                    ])
-                })
-                .collect(),
-        )
-    };
-    let changes_json = |changes: &[morva_core::StateChange]| {
-        Json::Array(
-            changes
-                .iter()
-                .map(|change| {
-                    Json::Object(vec![
-                        ("path", Json::string(&change.path)),
-                        (
-                            "before",
-                            change.before.as_ref().map_or(Json::Null, value_json),
-                        ),
-                        ("after", value_json(&change.after)),
-                    ])
-                })
-                .collect(),
-        )
-    };
-    let state_json = |state: &std::collections::BTreeMap<String, Value>| {
-        Json::Array(
-            state
-                .iter()
-                .map(|(path, value)| {
-                    Json::Object(vec![
-                        ("path", Json::string(path)),
-                        ("value", value_json(value)),
                     ])
                 })
                 .collect(),
@@ -1260,6 +1232,126 @@ pub fn simulate_report_with_mode(
             ("steps", steps),
         ]),
     }
+}
+
+/// The `prove` payload (DKS-1643): the verdict of every obligation of every
+/// action, or of the one named action.
+pub fn prove_report(model: &MachineModel<'_>, action: Option<&str>) -> SimulateOutcome {
+    let report = match morva_core::prove(model.document(), action) {
+        Ok(report) => report,
+        Err(item) => {
+            return SimulateOutcome::Selection(diagnostic(
+                "error",
+                item.code,
+                &item.message,
+                model.try_locate(item.span),
+            ));
+        }
+    };
+    let actions = report
+        .actions
+        .iter()
+        .map(|action| {
+            Json::Object(vec![
+                ("action", Json::string(&action.action)),
+                ("location", model.locate(action.span)),
+                (
+                    "obligations",
+                    Json::Array(
+                        action
+                            .obligations
+                            .iter()
+                            .map(|item| obligation_json(item, model))
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let count = |verdict| Json::UInt(report.count(verdict) as u64);
+    SimulateOutcome::Report {
+        success: report.succeeded(),
+        report: Json::Object(vec![
+            (
+                "summary",
+                Json::Object(vec![
+                    ("proved", count("proved")),
+                    ("counterexample", count("counterexample")),
+                    ("unknown", count("unknown")),
+                    ("unreachable", count("unreachable")),
+                ]),
+            ),
+            ("actions", Json::Array(actions)),
+        ]),
+    }
+}
+
+fn obligation_json(item: &Obligation, model: &MachineModel<'_>) -> Json {
+    let subject = match &item.kind {
+        ObligationKind::EntityInvariant { parameter, entity } => vec![
+            ("parameter", Json::string(parameter)),
+            ("entity", Json::string(entity)),
+        ],
+        ObligationKind::Lifecycle { name, path } => {
+            vec![
+                ("lifecycle", Json::string(name)),
+                ("path", Json::string(path)),
+            ]
+        }
+        ObligationKind::ActionInvariant | ObligationKind::Ensures => Vec::new(),
+    };
+    let reasons = match &item.verdict {
+        Verdict::Unknown { reasons } => reasons.iter().map(|item| Json::string(item)).collect(),
+        _ => Vec::new(),
+    };
+    let counterexample = match &item.verdict {
+        Verdict::Counterexample(found) => Json::Object(vec![
+            ("state", state_json(&found.state)),
+            ("changes", changes_json(&found.changes)),
+        ]),
+        _ => Json::Null,
+    };
+    let mut members = vec![("kind", Json::string(item.kind.as_str()))];
+    members.extend(subject);
+    members.extend([
+        ("location", model.locate(item.span)),
+        ("verdict", Json::string(item.verdict.as_str())),
+        ("reasons", Json::Array(reasons)),
+        ("counterexample", counterexample),
+    ]);
+    Json::Object(members)
+}
+
+fn changes_json(changes: &[morva_core::StateChange]) -> Json {
+    Json::Array(
+        changes
+            .iter()
+            .map(|change| {
+                Json::Object(vec![
+                    ("path", Json::string(&change.path)),
+                    (
+                        "before",
+                        change.before.as_ref().map_or(Json::Null, value_json),
+                    ),
+                    ("after", value_json(&change.after)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn state_json(state: &std::collections::BTreeMap<String, Value>) -> Json {
+    Json::Array(
+        state
+            .iter()
+            .map(|(path, value)| {
+                Json::Object(vec![
+                    ("path", Json::string(path)),
+                    ("value", value_json(value)),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn value_json(value: &Value) -> Json {

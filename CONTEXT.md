@@ -17,5 +17,9 @@ The action invariants and `ensures` predicates that must hold after effects exec
 _Avoid_: Output validation
 
 **Obvious contradiction**:
-A set of predicates whose unsatisfiability follows directly from resolved literal facts in one state phase, without symbolic execution or general theorem proving.
+A set of predicates whose unsatisfiability follows from resolved literal facts or bounded linear reasoning in one state phase, without symbolic execution or general theorem proving.
 _Avoid_: Formal proof, complete contradiction detection
+
+**One-step proof**:
+Evidence that every run of one action that starts valid, passes its preconditions, and stays in numeric range also satisfies its postconditions.
+_Avoid_: Verified system, correctness proof

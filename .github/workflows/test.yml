@@ -58,7 +58,7 @@ jobs:
               ;;
             core-simulation)
               cargo test -p morva-core --locked --test simulation
-              cargo test -p morva-core --locked --test modules --test lifecycle --test quantifiers --test protocol_projection
+              cargo test -p morva-core --locked --test modules --test lifecycle --test quantifiers --test protocol_projection --test ranges --test prove
               ;;
             cli-process)
               cargo test -p morva-machine --locked --all-targets
@@ -85,6 +85,7 @@ jobs:
           cargo run --locked -p morva-cli -- parse examples/order.morva
           cargo run --locked -p morva-cli -- inspect examples/order.morva
           cargo run --locked -p morva-cli -- simulate examples/order.morva NormalConfirmation
+          cargo run --locked -p morva-cli -- prove examples/wallet-debit.morva
           cargo run --locked -p morva-cli -- check examples/order-project
           cargo run --locked -p morva-cli -- parse examples/order-project
           cargo run --locked -p morva-cli -- inspect examples/order-project
