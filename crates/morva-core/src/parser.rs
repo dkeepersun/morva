@@ -986,7 +986,8 @@ impl Parser {
         }
     }
 
-    /// `sum(x in source where p ..., value)` or `count(x in source where p ...)`.
+    /// `sum(x in source where p ..., value)`, `count(x in source where p ...)`,
+    /// `forall(x in source where p ..., q)` or `exists(x in source where p ...)`.
     fn aggregate(&mut self) -> Result<Expr, Vec<Diagnostic>> {
         let function_name = self.reference_name("expected an aggregate")?;
         let function = AggregateFunction::from_name(&function_name.text).expect("checked");
@@ -1007,7 +1008,16 @@ impl Parser {
                 self.bump();
                 Some(Box::new(self.additive()?))
             }
-            AggregateFunction::Count => None,
+            AggregateFunction::ForAll => {
+                if !self.at_symbol(',') {
+                    return Err(
+                        self.error("MORVA1029", "forall needs ', predicate' after the rows")
+                    );
+                }
+                self.bump();
+                Some(Box::new(self.expression()?))
+            }
+            AggregateFunction::Count | AggregateFunction::Exists => None,
         };
         if !self.at_symbol(')') {
             return Err(self.error("MORVA1026", "expected ')' to close the aggregate"));

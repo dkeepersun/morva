@@ -63,7 +63,8 @@ pub(crate) enum ResolvedType<'a> {
     Enum(&'a Enum),
     /// Integer amount in the currency's minor unit, e.g. `Money<PHP>`.
     Money(Currency),
-    /// `List<Entity>`: rows read only through `sum` and `count` (DKS-1190).
+    /// `List<Entity>`: rows read only through `sum`, `count`,
+    /// `forall` and `exists` (DKS-1190, DKS-1639).
     List(&'a Entity),
 }
 
@@ -2305,12 +2306,14 @@ fn resolve_operand<'a, 'b>(
     }
 }
 
-/// `sum(x in rows where p, x.field)` and `count(x in rows where p)`.
+/// `sum(x in rows where p, x.field)`, `count(x in rows where p)`,
+/// `forall(x in rows where p, q)` and `exists(x in rows where p)`.
 ///
 /// `rows` must be a `List<Entity>` path. Inside the aggregate `x` names one
 /// row; every `where` is a Boolean predicate. `sum` adds a numeric field of
 /// the row, so an empty list sums to zero of that field's type and mixed
-/// currencies are a type error, not a runtime surprise.
+/// currencies are a type error, not a runtime surprise. `forall` and `exists`
+/// are Boolean and never feed static contradiction facts.
 #[allow(clippy::too_many_arguments)]
 fn check_aggregate<'a>(
     function: AggregateFunction,
@@ -2363,6 +2366,12 @@ fn check_aggregate<'a>(
     }
     match function {
         AggregateFunction::Count => Some(ResolvedType::Builtin(BuiltinType::Integer)),
+        AggregateFunction::Exists => Some(ResolvedType::Builtin(BuiltinType::Boolean)),
+        AggregateFunction::ForAll => {
+            let predicate = value.expect("parser requires a predicate");
+            check_predicate(predicate, fields, &scope, index, diagnostics);
+            Some(ResolvedType::Builtin(BuiltinType::Boolean))
+        }
         AggregateFunction::Sum => {
             let value = value.expect("parser requires a summed value");
             let ExprKind::Path(path) = &value.kind else {

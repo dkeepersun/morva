@@ -814,6 +814,10 @@ pub enum ExprKind {
     /// `count(x in source where p)` over a `List<Entity>` field (DKS-1190).
     /// Every `where` must hold for a row to count. The summed value is a
     /// numeric field of the row.
+    ///
+    /// `forall(x in source where p, q)` and `exists(x in source where p)`
+    /// are the Boolean members of the same family (DKS-1639): `value` holds
+    /// the predicate `q` of a `forall`.
     Aggregate {
         function: AggregateFunction,
         binder: Name,
@@ -830,6 +834,8 @@ pub enum ExprKind {
 pub enum AggregateFunction {
     Sum,
     Count,
+    ForAll,
+    Exists,
 }
 
 impl AggregateFunction {
@@ -837,6 +843,8 @@ impl AggregateFunction {
         match self {
             Self::Sum => "sum",
             Self::Count => "count",
+            Self::ForAll => "forall",
+            Self::Exists => "exists",
         }
     }
 
@@ -844,6 +852,8 @@ impl AggregateFunction {
         match name {
             "sum" => Some(Self::Sum),
             "count" => Some(Self::Count),
+            "forall" => Some(Self::ForAll),
+            "exists" => Some(Self::Exists),
             _ => None,
         }
     }

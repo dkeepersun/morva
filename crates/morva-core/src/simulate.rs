@@ -1669,7 +1669,11 @@ fn business_date(seconds: i64, offset_minutes: i64, cutoff_minutes: i64) -> Resu
     numeric::checked_date(shifted.div_euclid(86_400))
 }
 
-/// Sums or counts the rows of a list whose every filter holds.
+/// Folds the rows of a list whose every filter holds.
+///
+/// Rows are visited in list order. `forall` stops at the first row that breaks
+/// its predicate and `exists` at the first selected row, so an empty selection
+/// is `true` for `forall` and `false` for `exists`.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_aggregate(
     function: AggregateFunction,
@@ -1690,6 +1694,8 @@ fn evaluate_aggregate(
     };
     let mut total = match (function, value) {
         (AggregateFunction::Count, _) => Value::Integer(0),
+        (AggregateFunction::ForAll, _) => Value::Boolean(true),
+        (AggregateFunction::Exists, _) => Value::Boolean(false),
         (AggregateFunction::Sum, Some(value)) => {
             let ExprKind::Path(path) = &value.kind else {
                 unreachable!("checker requires a row field");
@@ -1738,6 +1744,21 @@ fn evaluate_aggregate(
         }
         if !selected {
             continue;
+        }
+        if function == AggregateFunction::Exists {
+            return Ok(Value::Boolean(true));
+        }
+        if let (AggregateFunction::ForAll, Some(predicate)) = (function, value) {
+            match evaluate_value(predicate, None, &row, state, model)? {
+                Value::Boolean(true) => continue,
+                Value::Boolean(false) => return Ok(Value::Boolean(false)),
+                _ => {
+                    return Err(RuntimeError {
+                        message: "forall predicate must evaluate to Boolean".to_owned(),
+                        span: predicate.span,
+                    });
+                }
+            }
         }
         let addend = match value {
             Some(value) => evaluate_value(value, None, &row, state, model)?,

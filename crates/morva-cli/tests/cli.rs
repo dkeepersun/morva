@@ -1239,7 +1239,7 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
         "\ndeclarations: system, module, entity, enum, lifecycle, action, dispatch, scenario\n"
     ));
     assert!(stdout.contains(
-        "\nexpression forms: path reference, Integer literal, Boolean literal, string literal (one line; \\\" \\\\ \\n \\t escapes), binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call, aggregate over a list (sum, count, where), list of instances (scenario given only)\n"
+        "\nexpression forms: path reference, Integer literal, Boolean literal, string literal (one line; \\\" \\\\ \\n \\t escapes), binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call, aggregate over a list (sum, count, where), quantifier over a list (forall, exists, where; simulated, never statically solved), list of instances (scenario given only)\n"
     ));
     assert!(stdout.contains("\narithmetic operators: +, -, *\n"));
     assert!(stdout.contains(
