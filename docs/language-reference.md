@@ -45,7 +45,31 @@ system Shop { entity Order { status: OrderStatus } }
 system Shop { action Confirm(order: Order) {} }
 ```
 
-装配只合并根 system 的子声明，之后继续使用全局短名解析。文件之间没有 import、模块作用域或 container reopening 语义。
+装配只合并根 system 的子声明，不同文件里的模块可以互相 import。同一个模块不能分散到多个文件里重复声明（container reopening），那会报重复声明。
+
+### 模块与 import（DKS-1636）
+
+```morva
+system PayoutBatch {
+  module Orders {
+    entity Line { amount: Money<PHP> }
+  }
+  module Payouts {
+    import Orders.Line as Item
+    entity Batch { lines: List<Item> }
+  }
+}
+```
+
+模块像一个目录：里面的名字在本模块内直接用，出了模块要写全路径，或者先 import。
+
+- 模块内的短名从最内层模块向外查找，直到 system 根；每一层先看自己的声明和 import。限定名（`Orders.Line`）总是从 system 根开始。
+- `import A.X` 或 `import A.X as Y` 只能直接写在模块里（否则 `MORVA1033`），对嵌套模块可见，但不会被再次导出。目标不存在报 `MORVA2036`，名字与本模块已有的名字冲突报 `MORVA2037`。
+- 类型、action、dispatch 和 scenario 都按同一规则解析；不同模块里的同名声明互不冲突。找不到的短名若在别的模块里存在，诊断会给出它的限定名。
+- `service`、`event`、`flow`、`policy` 不产生作用域，里面的名字属于外层模块。
+- `inspect`、模拟报告和协议都使用限定名。`simulate` 的 scenario 参数可以写限定名，也可以写全局唯一的短名。
+
+示例：`examples/module-payout-batch.morva`。
 
 ## 3. 强类型声明
 
@@ -78,7 +102,7 @@ entity Order {
 
 ### 列表（DKS-1190）
 
-`List<E>` 是 entity `E` 的行列表，只能作为 entity 字段类型，元素必须是 entity（否则 `MORVA2031`）。列表在 effect 中只读：不能赋值或 `+=`（`MORVA2016/2017`）。读取只通过两个聚合：
+`List<E>` 是 entity `E` 的行列表，只能作为 entity 字段类型，元素必须是 entity（否则 `MORVA2031`）。列表在 effect 中只读：不能赋值或 `+=`（`MORVA2016/2017`）。读取只通过聚合 `sum`、`count` 和量词 `forall`、`exists`：
 
 ```morva
 effects b.a_php_x = sum(r in b.php where r.merchant == A where r.account == X, r.amount)
@@ -90,6 +114,20 @@ effects b.rows = count(r in b.php)
 - 币种是类型的一部分：PHP 行和 USD 行放在不同类型的列表里，把 USD 列表的和赋给 PHP 字段在检查阶段报 `MORVA2026`，并指向该表达式。
 - 分组按维度写成多个带 `where` 的 `sum`。漏掉维度的分组可以用"各组之和等于总和"的 `ensures` 抓出，失败 span 指向该 ensures。
 
+#### forall 与 exists（DKS-1639）
+
+```morva
+requires exists(line in batch.lines)
+requires forall(line in batch.lines where line.state == Reviewed, line.amount > 0)
+```
+
+- `forall(r in rows where p, q)`：满足全部 `where` 的每一行都必须让 `q` 成立。逗号后的谓词必填（`MORVA1029`）。`exists(r in rows where p)`：至少有一行满足全部 `where`。
+- 没有行入选时，`forall` 为 `true`，`exists` 为 `false`。要求"非空且每行都满足"时两条都写。
+- 结果是 Boolean，可以出现在任何谓词位置和 Boolean 赋值中，可以嵌套，也可以引用外层的行名。
+- 模拟按列表顺序逐行求值，遇到决定结果的那一行就停。列表总是有限的，所以求值必然终止。
+- 量词只参与模拟，**不进入**静态矛盾检查：两条互相矛盾的 `forall` 不会在 `check` 阶段报错，因为空列表能同时满足它们。
+- `forall`、`exists` 不是保留字，只有写成 `forall(名字 in ...)` 时才是量词。
+
 scenario 中列表以实例名给出，行字段像 run 实参一样逐个给值：
 
 ```morva
@@ -98,7 +136,7 @@ given r1.amount = 70
 given r2.amount = 30
 ```
 
-同一列表中同一实例出现两次报 `MORVA3018`（相同取值的两行要用两个实例）；一个实例名在整个 scenario 中只能是一种 entity（`MORVA3016`）。行实例的字段当前只能在聚合内读取，scenario `expect` 不能直接写 `r1.amount`。完整示例：`examples/settlement-group.morva`（FIN-GROUP-01）。
+同一列表中同一实例出现两次报 `MORVA3018`（相同取值的两行要用两个实例）；一个实例名在整个 scenario 中只能是一种 entity（`MORVA3016`）。行实例的字段当前只能在聚合和量词内读取，scenario `expect` 不能直接写 `r1.amount`。完整示例：`examples/settlement-group.morva`（FIN-GROUP-01）。
 
 ### 日期（DKS-1192）
 
@@ -112,6 +150,26 @@ given r2.amount = 30
 | `business_date(秒, UTC 偏移分钟, 日切分钟)` | Date |
 
 `business_date` 是从时刻（Integer，UTC epoch 秒）到营业日的唯一途径，偏移和日切都必须写出：营业日 D 从当地 D 日 00:00 加日切分钟开始，`-120` 表示前一天 22:00 开始，`0` 表示零点，`240` 表示 04:00。偏移范围 ±18:00，日切范围 ±12:00，超出使动作被拒绝。Date 只能和 Date 比较（`MORVA2015`），不能做 `+ -`（用 `add_days`/`days_between`）。scenario 中 Date 字段写 `given x.on = date(2026, 1, 7)`。示例：`examples/rolling-reserve.morva`（FIN-RESERVE-01，按批次滚动释放保证金，累计法保证重复执行不多放）。
+
+### Lifecycle（DKS-1637）
+
+`lifecycle` 规定一个 enum 字段允许怎样变化，相当于这个字段的交通图：
+
+```morva
+lifecycle LineFlow for Line.state {
+  initial Draft
+  final Paid
+  Draft -> Reviewed
+  Reviewed -> Paid
+}
+```
+
+- `for` 后面必须是 entity 的 enum 字段（`MORVA1034`、`MORVA2038`），一个字段只能有一个 lifecycle。`initial`、`final` 和箭头右侧都可以用逗号列出多个状态；箭头写错报 `MORVA1035`，重复的 lifecycle、状态或迁移报 `MORVA2039`。
+- 图本身要完整（`MORVA2040`）：至少一个初始状态，每个 enum 成员都能从初始状态到达，没有出口的状态恰好就是 `final` 列出的状态。循环的状态机可以没有 `final`。"保持不变"总是允许的，不必写自迁移。
+- 模拟时比较每一步的前态与后态：变化不在图里，该步在 final invariants 阶段被拒绝并整体回滚。只比较一步的两端，不看 effects 中间经过的值。given 可以从任意状态开始；此前没有值的字段，第一次写入必须是初始状态。
+- 静态检查只在一定不合法时报 `MORVA2041`：在 `requires` 允许的所有前态下，effect 写入的状态都不可达。
+
+示例：`examples/payout-replay.morva`、`examples/module-payout-batch.morva`。
 
 ### Action
 
@@ -221,7 +279,7 @@ scenario ThreeRefunds {
 - entity 参数仍只接受实例名；给 entity 参数传常量、或给标量参数传非 enum 成员的名字，报 `MORVA3019`。`List<...>` 参数不能作为 run 参数（`MORVA3009`）。
 - 标量参数在 action 内按参数名读取（`amount`），只读，不进入状态快照。
 - 可执行幂等键把标量实参算作请求指纹的一部分：同键同金额是重放，同键不同金额是冲突。
-- dispatch 参数仍只能是 entity；checked-semantics 协议 v1 不投影标量实参。示例：`examples/refund-amounts.morva`。
+- dispatch 参数仍只能是 entity。示例：`examples/refund-amounts.morva`。
 
 ## 4. 表达式
 
@@ -252,6 +310,8 @@ path
 -operand
 left + right / left - right / left * right
 function(arguments)
+sum(row in list where predicate, row.field) / count(row in list where predicate)
+forall(row in list where predicate, predicate) / exists(row in list where predicate)
 left == right
 left != right
 left > right
@@ -290,11 +350,13 @@ Effects 仍按源码顺序解释。每个路径最后一次直接字面量 `=` �
 
 ## 5. 兼容容器
 
-Parser 识别下列声明关键字，但除 `system/entity/enum/action/scenario` 外都只作为兼容容器：
+下列声明关键字只作为兼容容器：
 
 ```text
-module service event flow lifecycle policy
+service event flow policy
 ```
+
+`module` 和 `lifecycle` 自 DKS-1636、DKS-1637 起有真实语义，不再是兼容容器。
 
 兼容容器保留名称、span 和嵌套声明；其其他内容可能被跳过，不参与专有语义检查或模拟。因此“能解析”不等于“已支持”。
 
@@ -368,8 +430,8 @@ action ComputeTax(order: Order) {
 ## 7. 名称规则
 
 - 声明、字段、参数和 enum member 在各自检查范围内必须唯一。
-- 类型短名当前全局解析；跨容器同名类型是歧义。
-- action（含 dispatch）与 scenario 名必须各自在全局唯一，以支持无模块限定的模拟选择。
+- 名称按模块解析，规则见第 2 节；同一模块内（包括其中的兼容容器）同名类型是歧义。
+- action（含 dispatch）与 scenario 名必须各自在所属模块内唯一。
 - 语言关键字、行为关键字和 Boolean 字面量不能用作普通声明名。
 - `given`、`run`、`expect` 是 scenario 项开头的上下文关键字，在其他名称位置可合法使用。
 
@@ -391,7 +453,7 @@ Effects 按源码顺序在前态的试算副本上生效，Integer `+=/-=` 使�
 
 ## 9. 不受支持的语法/语义
 
-当前不支持字符串的大小比较与拼接等操作、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、模块限定名、import、递归项目发现、manifest、flow/lifecycle 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 无法投影 dispatch 和多步 scenario，会返回投影错误。
+当前不支持字符串的大小比较与拼接等操作、`&&` 逻辑运算、内建函数以外的函数调用、换汇、结果为 Decimal 的除法、嵌套对象构造、跨文件重开同一模块、import 再导出、递归项目发现、manifest、flow 执行、`event` 容器执行（可执行的事件分派用 `dispatch`）、run 之间注入新输入、`List<Entity>` 以外的集合和对列表的写入、分组键作为值输出、时刻与时长类型（时刻用 Integer epoch 秒）、幂等条目过期、重试执行、IO 或通用代码块。checked-semantics 协议 v1 只接受单个文件，不投影多文件项目。
 
 ## 10. 稳定性说明
 

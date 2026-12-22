@@ -10,7 +10,7 @@ Source code answers *how a system is implemented*. Morva aims to state *what mus
 
 The current v0.1 scope is intentionally small:
 
-- strongly typed `system`, `entity`, `enum`, `action`, and `scenario` syntax models;
+- strongly typed `system`, `module`, `entity`, `enum`, `lifecycle`, `action`, `dispatch`, and `scenario` syntax models, with module scopes and `import`;
 - fields, parameters, enum members, and `requires`, `effects`, `ensures`, and `invariant` clauses;
 - `//` line comments and nested `/* ... */` block comments whose newlines still separate syntax;
 - duplicate-name, type, field-path, enum-member, effect-target, canonical expression type, comparison, and effect-value checks;
@@ -37,8 +37,8 @@ ignores is not reproduced.
 
 `check` reports compatibility containers as `MORVA5001` warnings and each parsed
 action soft behavior as `MORVA5002` on stderr while remaining successful when no
-semantic errors exist. The bundled single-file example therefore emits three warnings:
-one for `module Orders`, plus one each for `idempotent` and `implementation_hint`.
+semantic errors exist. The bundled single-file example therefore emits two warnings:
+one each for `idempotent` and `implementation_hint`.
 These warnings do not change its semantics or simulation.
 
 Each command also accepts a directory. A project directory contains direct-child,

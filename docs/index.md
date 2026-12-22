@@ -8,7 +8,7 @@
 - 主语言：Rust 2024 edition
 - 架构：lexer → parser → typed AST → semantic check → CLI/simulator
 - Source of Truth：经过人工审核的 `.morva` 源码
-- 当前状态：v0.1 semantic core、多文件装配、Boolean 取反/析取与三态矛盾分析、四命令 `--format json`、checked-semantics 协议单文件切片与只读 MCP 服务器已完成；CI 由 GitHub 托管运行成功，branch protection 尚未启用
+- 当前状态：v0.1 semantic core、多文件装配、Boolean 取反/析取与三态矛盾分析、模块与 import、lifecycle、列表量词、`--format json`、checked-semantics 协议（单文件，`morva export`）与只读 MCP 服务器已完成；CI 由 GitHub 托管运行成功，branch protection 尚未启用
 
 ## 必读文档
 

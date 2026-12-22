@@ -58,6 +58,7 @@ jobs:
               ;;
             core-simulation)
               cargo test -p morva-core --locked --test simulation
+              cargo test -p morva-core --locked --test modules --test lifecycle --test quantifiers --test protocol_projection
               ;;
             cli-process)
               cargo test -p morva-machine --locked --all-targets

@@ -50,6 +50,7 @@ presentation     language semantics
 | `ast.rs` | 带 span 的声明、表达式、赋值和 scenario 模型 | 查找、验证、执行 |
 | `lexer.rs` | 把 UTF-8 源码分解为 token，拒绝不支持字符 | 语法和语义恢复 |
 | `parser.rs` | 构造强类型 AST，维护兼容解析白名单 | 名称解析、类型检查 |
+| `resolve.rs` | 模块作用域、import 与限定名解析 | 类型检查 |
 | `project.rs` | 装配同名 system、分配 checked virtual span、回映射 `SourceId + LocalSourceSpan` | 文件发现、IO、模块语义 |
 | `semantic.rs` | 建索引并检查声明、引用、effect、scenario 结构和有限字面量事实一致性 | 形式化证明、完整类型系统 |
 | `diagnostic.rs` | 稳定 code/message/span 数据模型 | 行列和终端渲染 |
@@ -61,15 +62,15 @@ presentation     language semantics
 
 ## 3. 核心数据模型
 
-`Document` 包含声明树。强类型声明为 `System`、`Entity`、`Enum`、`Action`、`Scenario`；其他已识别声明使用 `Container` 保存层级但不提供专有语义。`Action.soft_behaviors` 以 `SoftBehaviorKind + keyword Span` 保存最小 provenance，payload/body 不进入 AST。
+`Document` 包含声明树。强类型声明为 `System`、`Module`、`Entity`、`Enum`、`Lifecycle`、`Action`、`Dispatch`、`Scenario`；其他已识别声明使用 `Container` 保存层级但不提供专有语义。`Action.soft_behaviors` 以 `SoftBehaviorKind + keyword Span` 保存最小 provenance，payload/body 不进入 AST。
 
 表达式当前仅包含 Integer、Boolean、Path 和二元比较。effects 使用独立 `Assignment`，从类型层面区分谓词与状态写入。`Span` 使用 UTF-8 字节区间；单文件 AST 保持本地 offset，多文件私有 merged AST 使用互不重叠的 checked virtual base。`SourceMap::locate_virtual_span` 只接受 merged document 的虚拟 span，并在 CLI 呈现前恢复 `SourceId + LocalSourceSpan`；`ProjectDiagnostic::Source` 已明确持有本地 diagnostic，不能再次回映射。公开 `Span` 与 `Diagnostic` 形状不变。
 
 ## 4. 名称与类型解析
 
 - 文档必须有且仅有一个顶层 system。
-- 当前没有模块作用域。entity、enum、action、scenario 的短名按相应规则全局查找。
-- 同名短类型即使位于不同兼容容器中也被视为歧义。
+- `resolve.rs` 把文档中的每个引用改写为限定名，之后的检查、模拟和协议投影都只看限定名。短名由内层模块向外查找。
+- 同一模块内的同名短类型，即使位于不同兼容容器中，也被视为歧义。
 - 内建类型名不能被用户类型覆盖。
 - 裸标识符只可在明确 enum 期望类型下解释为 enum member。
 - Checker 将 `Bool`/`Boolean`、`Int`/`Integer`、`ID`/`Id` 规范化为相同 builtin family；解析失败使用内部 invalid 结果抑制派生类型诊断。
@@ -120,6 +121,6 @@ presentation     language semantics
 - 当前明显矛盾检查只覆盖同阶段精确字面量事实和最终直接赋值；不实例化 entity invariant，不内联 scenario/action，不做区间推理、跨阶段未写路径推理或 compound folding。
 - Simulator 仍保留类型守卫作为纵深防御；其值域仍只含 enum、Boolean 和 Integer，不能由静态 Decimal 规则推导出 Decimal 模拟支持。
 - 负整数字面量尚未形成产品契约；有界诊断窗口不限制完整 message 或安全路径的总输出大小。
-- 模块作用域、稳定机器可读输出和增量分析均未设计。
+- 增量分析未设计；同一模块不能跨文件重开。
 
 处理这些债务时必须先写失败测试和独立规格，不能借机扩大语言范围。

@@ -1,6 +1,6 @@
 # Morva 实现状态
 
-最后核对：2026-12-18（main `ee87997` 起）。当前能力以下列已完成规格、对应源码/公开测试和实际质量门禁结果为证据；提交锚定的历史数字不代表当前总量。
+最后核对：2026-12-22。当前能力以下列已完成规格、对应源码/公开测试和实际质量门禁结果为证据；提交锚定的历史数字不代表当前总量。
 
 ## 已实现且有自动化测试
 
@@ -28,6 +28,9 @@
 - `opaque "理由"`（DKS-1309）：显式承认模型外规则；`check` 报 `MORVA5003`（关键，`--strict` 下失败），`inspect` 单列，运行它的 scenario 一律以 `MORVA4005` 失败。
 - 字符串字面量（DKS-1310）：String/ID 字段可用 `==`、`!=`、`=` 与 scenario given/expect，模拟按精确文本执行，矛盾检查把字符串当精确事实；示例 `examples/merchant-authorize.morva`。
 - 标量 run 实参（DKS-1311）：action 可声明 Integer/Decimal/Money/Boolean/enum/Date/String/ID 参数，`run Refund(o, 300, "damaged")` 直接传常量；类型按 given 规则检查，幂等指纹包含标量实参；示例 `examples/refund-amounts.morva`。
+- 模块作用域与 import（DKS-1636）：限定名、`import A.X [as Y]`、由内向外的短名查找；检查、模拟、报告与协议共用同一次名称解析。
+- `lifecycle` 状态机（DKS-1637）：检查图的完整性，模拟时拒绝未声明的状态变化，静态只报一定不合法的写入。
+- 列表量词（DKS-1639）：`forall`/`exists`，只参与模拟，不进入静态矛盾检查。
 - 财务示例与原生验证：`examples/settlement-fee`、`settlement-group`、`rolling-reserve`、`payin-refund`、`payout-replay`、`payout-compensation`、`idempotent-payin`，由对应 `crates/morva-core/tests/*.rs` 原生执行（DKS-1191/1193/1199）。
 - 自动化测试覆盖 core 语法、语义、模拟公开 API、runtime guard 与 CLI 进程级契约；当前总数以 `cargo test --workspace --locked` 的实际结果为准。
 - LF、CRLF、CR 统一作为单个逻辑换行；注释、parser 分隔、原源 byte span 与 CLI 混合换行行列保持一致。
@@ -35,12 +38,12 @@
 - 普通诊断和模拟失败共享有界源码窗口；excerpt 与 marker 分别不超过 160 个渲染字符，换行终止符不回显，所有 UTF-8 路径输出安全转义控制字符。
 - Additive core analysis report 为每个兼容容器生成结构化 `MORVA5001`，并为每个 action soft behavior 生成结构化 `MORVA5002`；Project 将 keyword span 单次回映到责任源，CLI `check` 安全渲染 warning 且 warning-only 仍退出 0，旧 `check()` 与 simulator 保持 error-only。
 - CLI `inspect` 消费同一 analysis notices，在存在未建模内容时追加确定的 `unmodeled:` 摘要：容器 kind/name 与 action/soft behavior 按源码顺序（项目按文件顺序）列出，只显示结构化名称、不回显正文；无未建模内容时不输出摘要，重复运行 byte-identical。
-- Checked-semantics 协议 v1 单文件生产切片（`morva_core::protocol`）：`checked_semantics_single_file` 从既有 parser/checker/analyzer 投影版本化协议文档（inline source + SHA-256 revision、typed findings、coverage、零错误时的完整 closed checked model，含 `not`/`or`）；`validate()` 在序列化前证明 digest、range、status/coverage、key 唯一性、引用解析与源投影完整性；`to_canonical_json()` 输出确定的两空格缩进 RFC 8259 JSON（拒绝未通过校验的文档）。std-only：仓库自带 FIPS 180-4 SHA-256（NIST + 协议 known-answer 向量锁定）与手写 canonical JSON emitter，零第三方依赖。CLI 暴露仍按契约延后。
-- Core 提供版本化 `capabilities()` 能力清单（当前 v6，含各构造的支持级别 parsed/checked/executable 与是否关键）：语义声明、clause、表达式形态、操作符、字面量、builtin 类型与别名、模拟值类型与七阶段、兼容容器、soft behavior 和明确不支持类别；容器/soft behavior/操作符/阶段直接复用 parser、AST 与 simulator 的同一常量，公开测试逐项验证清单与实际解析、检查行为一致。`morva capabilities` 命令不读文件、输出确定文本并退出 0。
+- Checked-semantics 协议 v1 单文件生产切片（`morva_core::protocol`）：`checked_semantics_single_file` 从既有 parser/checker/analyzer 投影版本化协议文档（inline source + SHA-256 revision、typed findings、coverage、零错误时的完整 closed checked model；DKS-1638 起覆盖全部可执行写法：模块、lifecycle、dispatch、多次 run、金额/日期/列表、算术、内建函数、聚合与量词、标量实参、幂等键，新增能力以 `capabilities` 数组声明）；`validate()` 在序列化前证明 digest、range、status/coverage、key 唯一性、引用解析与源投影完整性；`to_canonical_json()` 输出确定的两空格缩进 RFC 8259 JSON（拒绝未通过校验的文档）。std-only：仓库自带 FIPS 180-4 SHA-256（NIST + 协议 known-answer 向量锁定）与手写 canonical JSON emitter，零第三方依赖。CLI 以 `morva export <file>` 输出该文档。
+- Core 提供版本化 `capabilities()` 能力清单（当前 v7，含各构造的支持级别 parsed/checked/executable 与是否关键）：语义声明、clause、表达式形态、操作符、字面量、builtin 类型与别名、模拟值类型与七阶段、兼容容器、soft behavior 和明确不支持类别；容器/soft behavior/操作符/阶段直接复用 parser、AST 与 simulator 的同一常量，公开测试逐项验证清单与实际解析、检查行为一致。`morva capabilities` 命令不读文件、输出确定文本并退出 0。
 
 ## 兼容解析但没有专有语义
 
-- `module`、`service`、`event`、`flow`、`lifecycle`、`policy`。
+- `service`、`event`、`flow`、`policy`。
 - `atomic`、`idempotent`、`timeout`、`retry`、`implementation_hint`（可执行的幂等用 `idempotency key`）：AST 只保留 kind 与 keyword span provenance；payload/body 不保留、不验证、不执行，但显式 analysis 会报告 `MORVA5002`。
 
 这些构造不得出现在“已验证能力”清单中。修改兼容行为前应先保护已有示例。
@@ -63,11 +66,11 @@
 
 ### 作用域与协议
 
-- 没有模块作用域或限定名，同名短类型直接报歧义。
-- 多文件项目不递归、不支持 manifest/import/container reopening；目录发现仅限直接子级小写 `.morva` 普通文件。
+- 同一模块内的同名类型直接报歧义；import 不再导出；同一模块不能在多个文件里重复声明。
+- 多文件项目不递归、不支持 manifest/container reopening；目录发现仅限直接子级小写 `.morva` 普通文件。
 - 项目读取拒绝 symlink、目录外 canonical target 和发现后身份变化；Unix 以 device/inode 复核打开句柄。标准库无法跨平台提供原子 `nofollow`，非 Unix 身份校验较弱，且并发原地改写同一文件不承诺快照隔离。
-- 机器输出为 morva.cli/v1 envelope 与 checked-semantics v1 单文件切片；checked-semantics 的多文件生产、dispatch 与多步 scenario 投影、CLI 暴露与 JSONL/streaming 仍未实现。
-- 标量 run 实参只能是常量，dispatch 参数仍只能是 entity；checked-semantics 协议不投影标量实参。
+- 机器输出为 morva.cli/v1 envelope 与 checked-semantics v1 单文件切片；checked-semantics 的多文件生产与 JSONL/streaming 仍未实现。
+- 标量 run 实参只能是常量，dispatch 参数仍只能是 entity。
 - 没有增量分析、formatter、Tree-sitter 或 LSP。
 
 ## 已批准并完成的规格
@@ -82,12 +85,12 @@ behavior warnings、unmodeled inspect summary、capability inventory、Boolean
 negation/grouping、Boolean disjunction、nested Boolean contradictions、
 checked-semantics v1（单文件切片）、read-only MCP server。
 
-之后按 Linear 工单交付（2026-12）：DKS-1186 失败轨迹与已提交状态分离、DKS-1187 严格模式、DKS-1189 精确金额与显式舍入、DKS-1190 列表聚合、DKS-1191 退款费率快照、DKS-1192 日期与营业日、DKS-1193 分润独立验算、DKS-1195 多步 scenario 与 dispatch、DKS-1198 幂等键、DKS-1199 出款补偿。
+之后按 Linear 工单交付（2026-12）：DKS-1186 失败轨迹与已提交状态分离、DKS-1187 严格模式、DKS-1189 精确金额与显式舍入、DKS-1190 列表聚合、DKS-1191 退款费率快照、DKS-1192 日期与营业日、DKS-1193 分润独立验算、DKS-1195 多步 scenario 与 dispatch、DKS-1198 幂等键、DKS-1199 出款补偿、DKS-1636 模块与 import、DKS-1637 lifecycle、DKS-1638 协议补全、DKS-1639 列表量词。
 
 冻结块记录人类批准意图，其他 AI 不得自行修改其边界或把未完成方向标为已完成。
 
 ## 下一阶段候选（尚未批准实现）
 
-下一阶段候选：模块作用域与 import、机器协议覆盖 dispatch/多步、`lifecycle` 状态机。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
+下一阶段候选：协议的多文件生产、跨文件重开模块。Tree-sitter、LSP、图导出和 flow 模拟只能按真实用例独立立项。
 
 任何候选进入开发前都需要：问题陈述、边界、I/O 矩阵、验收标准、测试计划和人工批准。

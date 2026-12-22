@@ -41,18 +41,24 @@ variable divisors are simulated exactly but never enter static solving; `MORVA50
 - [x] DKS-1310 String literals with equality
 - [x] DKS-1311 scalar run arguments
 
+## Second tier (2026-12-22)
+
+- [x] DKS-1636 module scopes, qualified names, and `import`
+- [x] DKS-1637 `lifecycle` state machines, checked and enforced per step
+- [x] DKS-1639 `forall`/`exists` over read-only lists, simulation only (L3 partly unfrozen, human-approved)
+- [x] DKS-1638 checked-semantics projection of every executable construct, and `morva export`
+
 ## After the core is stable
 
-- module scoping, qualified names, and import
-- checked-semantics projection of dispatch and multi-run scenarios
-- `lifecycle` state-machine semantics
+- checked-semantics projection of multi-file projects
+- one module reopened across several files
 - Tree-sitter grammar and syntax highlighting
 - LSP diagnostics, navigation, and completion
 - AI `grill`, `review`, and `challenge` over the machine-readable representations
 - Mermaid/graph export
 - Flow simulation, if concrete examples justify it
 
-These are directions, not commitments. Formal verification and implementation code generation remain outside scope; L3 collections/quantifiers stay frozen pending real-model evidence.
+These are directions, not commitments. Formal verification and implementation code generation remain outside scope; L3 beyond read-only lists stays frozen pending real-model evidence.
 
 ## Repository quality gate
 

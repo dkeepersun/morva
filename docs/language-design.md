@@ -32,7 +32,7 @@ atomic idempotent timeout retry
 implementation_hint
 ```
 
-The current semantic core models `system`, `entity`, `enum`, `action`, and `scenario`, including enum members, fields, parameters, scenario items, and `requires`, `effects`, `ensures`, and `invariant` clauses. Broader declaration kinds remain compatibility containers. Within an action, only the documented soft items `atomic`, `idempotent`, `timeout`, `retry`, and `implementation_hint` are accepted outside the semantic behavior model; unknown items are errors. Their AST representation retains only kind and keyword span provenance, not payload or executable semantics.
+The current semantic core models `system`, `module`, `entity`, `enum`, `lifecycle`, `action`, `dispatch`, and `scenario`, including enum members, fields, parameters, scenario items, and `requires`, `effects`, `ensures`, and `invariant` clauses. Broader declaration kinds remain compatibility containers. Within an action, only the documented soft items `atomic`, `idempotent`, `timeout`, `retry`, and `implementation_hint` are accepted outside the semantic behavior model; unknown items are errors. Their AST representation retains only kind and keyword span provenance, not payload or executable semantics.
 
 ## Sketch grammar
 
@@ -77,7 +77,11 @@ The current analyzer performs semantic static validation, not theorem proving. I
 
 Ordered comparison accepts Integer or Decimal. A non-negative Integer literal in an explicit Decimal comparison or assignment context is treated as an exact Decimal constant; this is a local compatibility rule, not general numeric conversion. Entity values may only be traversed to fields, not compared or assigned as whole objects.
 
-Morva does not yet implement module lookup rules. If compatibility containers introduce multiple types with the same short name, use of that short name is rejected as ambiguous regardless of declaration order.
+A `module` is a name scope (DKS-1636). A short name resolves from the innermost module outwards to the system root, seeing each scope's own declarations and imports; a qualified name always starts at the root. A resolution pass rewrites every reference to its qualified name, so the checker, the simulator, and the protocol share one rule. Compatibility containers are transparent: two types with the same short name inside one module are ambiguous regardless of declaration order.
+
+A `lifecycle` (DKS-1637) states the allowed transitions of one enum field. The checker validates the graph and reports an effect only when every state its guards allow makes the write illegal. The simulator compares the field before and after each step and rejects an undeclared transition.
+
+Quantifiers over a read-only list (DKS-1639, human-approved 2026-12-22) are bounded by the list and only simulated; static contradiction checks treat them as unknown.
 
 ## Simulation boundary
 
@@ -89,7 +93,7 @@ given* → (run expect*)+
 
 Each run and the expects after it form a step that starts from the previous step's committed state; simulation stops at the first step that is not committed. A run names an action or a `dispatch`, which executes the one handler action whose guards hold. Run arguments bind positionally: entity parameters take distinct entity instances, and an argument name means the same instance in every step; scalar parameters take constants (DKS-1311). `given` initializes direct fields with constants of the field type. Non-linear arithmetic (variable products and variable divisors) is simulated exactly but never enters static contradiction solving, and `check` reports it as `MORVA5004` (evolution policy §4.2, revised 2026-12-18). Execution applies givens, initial entity invariants, requires and action invariants, ordered effects, final action/entity invariants, ensures, then expects. All reads must already be initialized, and Integer compound assignments use checked arithmetic.
 
-Simulation does not support scalar action parameters, aliases, new inputs between runs, flows, lifecycles, cross-scenario state, external I/O, or application code. It is a model-level interpreter, not a general runtime.
+Simulation does not support aliases, new inputs between runs, flows, cross-scenario state, external I/O, or application code. It is a model-level interpreter, not a general runtime.
 
 ## Implementation hints
 
