@@ -36,11 +36,11 @@ fn codes(source: &str) -> Vec<&'static str> {
 #[test]
 fn compatibility_containers_are_non_fatal_structured_notices() {
     let source = r#"system Shop {
-  module Modules {
+  service Modules {
     service Services {
       event Events {
         flow Flows {
-          lifecycle Lifecycles {
+          service Lifecycles {
             policy Policies {
               compatibility_only content
             }
@@ -57,11 +57,11 @@ fn compatibility_containers_are_non_fatal_structured_notices() {
     assert_eq!(report.notices.len(), 6);
     assert!(check(&document).is_empty());
     for (notice, (kind, name)) in report.notices.iter().zip([
-        ("module", "Modules"),
+        ("service", "Modules"),
         ("service", "Services"),
         ("event", "Events"),
         ("flow", "Flows"),
-        ("lifecycle", "Lifecycles"),
+        ("service", "Lifecycles"),
         ("policy", "Policies"),
     ]) {
         assert_eq!(notice.code, "MORVA5001");
@@ -202,14 +202,14 @@ fn action_soft_behaviors_are_non_fatal_structured_notices() {
 #[test]
 fn analysis_keeps_compatibility_notices_separate_from_semantic_errors() {
     let document =
-        parse("system Shop {\n  module Orders {}\n  entity Item { value: Missing }\n}\n")
+        parse("system Shop {\n  service Orders {}\n  entity Item { value: Missing }\n}\n")
             .expect("syntax remains valid");
     let report = analyze(&document);
     assert_eq!(report.notices.len(), 1);
     assert_eq!(report.errors, check(&document));
     assert_eq!(report.errors[0].code, "MORVA2007");
 
-    let duplicate = parse("system Shop {\n  module Orders {}\n  module Orders {}\n}\n")
+    let duplicate = parse("system Shop {\n  service Orders {}\n  service Orders {}\n}\n")
         .expect("duplicate container names remain syntactically valid");
     let duplicate_report = analyze(&duplicate);
     assert!(matches!(
@@ -422,7 +422,7 @@ fn token_split_comments_are_rejected_in_skipped_and_consecutive_content() {
         "system Sh/**//**/op {}",
         "system Shop { action Save { implementation_hint { storage: rela/**/tional } } }",
         "system Shop { action Save { timeout 1/**/0 } }",
-        "system Shop { module Compat { custom Or/**/der } }",
+        "system Shop { service Compat { custom Or/**/der } }",
     ] {
         let diagnostics = parse(source).unwrap_err();
         assert_eq!(diagnostics.len(), 1, "{source}");
@@ -1508,13 +1508,13 @@ fn exactly_one_system_must_be_at_the_document_root() {
 #[test]
 fn globally_ambiguous_short_type_names_are_rejected() {
     let first = r#"system Shop {
-  module A { entity Item {} }
-  module B { entity Item {} }
+  service A { entity Item {} }
+  service B { entity Item {} }
 }
 "#;
     let second = r#"system Shop {
-  module B { entity Item {} }
-  module A { entity Item {} }
+  service B { entity Item {} }
+  service A { entity Item {} }
 }
 "#;
     assert!(codes(first).contains(&"MORVA2008"));
@@ -1638,7 +1638,7 @@ fn malformed_soft_behaviors_keep_existing_parser_errors_without_partial_analysis
 #[test]
 fn soft_container_and_semantic_findings_share_source_order_and_legacy_check_parity() {
     let source = r#"system Shop {
-  module Compat {}
+  service Compat {}
   action Save {
     retry 2
     retry 3
@@ -1677,7 +1677,16 @@ fn capability_inventory_matches_public_language_behavior() {
 
     assert_eq!(
         inventory.declarations,
-        ["system", "entity", "enum", "action", "dispatch", "scenario"]
+        [
+            "system",
+            "module",
+            "entity",
+            "enum",
+            "lifecycle",
+            "action",
+            "dispatch",
+            "scenario"
+        ]
     );
 
     for kind in &inventory.compatibility_containers {
@@ -1769,14 +1778,14 @@ fn capability_inventory_matches_public_language_behavior() {
 
 /// NFR-04: deterministic synthetic model of `units` repeated declaration
 /// groups. Each unit contributes one enum, one entity, one action, one
-/// scenario, and one compatibility module (one analysis notice).
+/// scenario, and one compatibility service (one analysis notice).
 fn scaled_model(units: usize) -> String {
     let mut source = String::from("system Scale {\n");
     for index in 0..units {
         source.push_str(&format!(
             concat!(
                 "  enum Status{i} {{\n    Open{i}\n    Closed{i}\n  }}\n",
-                "  module Compat{i} {{}}\n",
+                "  service Compat{i} {{}}\n",
                 "  entity Item{i} {{\n    value{i}: Integer\n    status{i}: Status{i}\n    invariant value{i} >= 0\n  }}\n",
                 "  action Act{i}(item: Item{i}) {{\n    requires item.status{i} == Open{i}\n    effects item.value{i} += 1\n    ensures item.value{i} >= 1\n  }}\n",
                 "  scenario Run{i} {{\n    given item.value{i} = 0\n    given item.status{i} = Open{i}\n    run Act{i}(item)\n    expect item.value{i} == 1\n  }}\n"

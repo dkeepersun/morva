@@ -41,8 +41,8 @@ fn assembles_cross_file_references_and_simulates_seven_phases() {
 
 #[test]
 fn maps_compatibility_notices_to_the_responsible_project_source() {
-    let first = "system Shop {\n  module First {}\n}\n";
-    let second = "system Shop {\n  module Other {}\n  entity Item { value: Missing }\n}\n";
+    let first = "system Shop {\n  service First {}\n}\n";
+    let second = "system Shop {\n  service Other {}\n  entity Item { value: Missing }\n}\n";
     let project = Project::parse([
         ("01-compat.morva", first),
         ("02-compat-error.morva", second),
@@ -219,7 +219,14 @@ fn empty_project_has_a_project_level_diagnostic_without_a_source_id() {
 #[test]
 fn rebases_every_nested_ast_span_variant_and_roundtrips_exactly() {
     let rich_source = r#"system Shop {
+  module Shared {
+    enum Unit {
+      Piece
+    }
+  }
   module Domain {
+    import Shared.Unit
+    import Shared.Unit as Measure
     enum State {
       Ready
       Done
@@ -229,6 +236,11 @@ fn rebases_every_nested_ast_span_variant_and_roundtrips_exactly() {
       active: Boolean
       state: State
       invariant count >= 0
+    }
+    lifecycle ItemFlow for Item.state {
+      initial Ready
+      final Done
+      Ready -> Done
     }
     action Change(item: Item) {
       atomic
@@ -264,8 +276,8 @@ fn rebases_every_nested_ast_span_variant_and_roundtrips_exactly() {
     };
     let mut expected = Vec::new();
     let mut virtual_spans = Vec::new();
-    collect_declaration_spans(&local_system.declarations[0], &mut expected);
-    collect_declaration_spans(&merged_system.declarations[0], &mut virtual_spans);
+    collect_declaration_spans(&local_system.declarations[1], &mut expected);
+    collect_declaration_spans(&merged_system.declarations[1], &mut virtual_spans);
     assert_eq!(expected.len(), virtual_spans.len());
     assert!(
         expected.len() > 50,
@@ -288,6 +300,23 @@ fn collect_declaration_spans(declaration: &Declaration, spans: &mut Vec<Span>) {
             }
         }
         Declaration::Container(item) => {
+            for child in &item.declarations {
+                collect_declaration_spans(child, spans);
+            }
+        }
+        Declaration::Lifecycle(item) => {
+            spans.extend([item.entity.span, item.field.span]);
+            for state in item.initial_states.iter().chain(&item.final_states) {
+                spans.push(state.span);
+            }
+            for transition in &item.transitions {
+                spans.extend([transition.from.span, transition.to.span]);
+            }
+        }
+        Declaration::Module(item) => {
+            for import in &item.imports {
+                spans.extend([import.span, import.target.span, import.local_name().span]);
+            }
             for child in &item.declarations {
                 collect_declaration_spans(child, spans);
             }

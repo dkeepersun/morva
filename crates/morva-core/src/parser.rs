@@ -2,11 +2,18 @@ use crate::Diagnostic;
 use crate::ast::*;
 use crate::lexer::{Token, TokenKind, lex};
 
-pub(crate) const SEMANTIC_DECLARATION_KINDS: &[&str] =
-    &["system", "entity", "enum", "action", "dispatch", "scenario"];
+pub(crate) const SEMANTIC_DECLARATION_KINDS: &[&str] = &[
+    "system",
+    "module",
+    "entity",
+    "enum",
+    "lifecycle",
+    "action",
+    "dispatch",
+    "scenario",
+];
 
-pub(crate) const COMPATIBILITY_CONTAINER_KINDS: &[&str] =
-    &["module", "service", "event", "flow", "lifecycle", "policy"];
+pub(crate) const COMPATIBILITY_CONTAINER_KINDS: &[&str] = &["service", "event", "flow", "policy"];
 
 const RESERVED_NAMES: &[&str] = &[
     "system",
@@ -82,10 +89,176 @@ impl Parser {
             }
             if self.current_declaration_kind().is_some() {
                 declarations.push(self.declaration()?);
+            } else if self.at_identifier("import") {
+                return Err(self.error(
+                    "MORVA1033",
+                    "import is only allowed directly inside a module; elsewhere use the qualified name",
+                ));
             } else {
                 return Err(self.error("MORVA1005", "expected a declaration"));
             }
         }
+    }
+
+    /// A module holds imports and declarations only; unlike a compatibility
+    /// container it never skips text it does not understand.
+    fn module(&mut self, start: Span, name: Name) -> Result<Declaration, Vec<Diagnostic>> {
+        self.expect_block("expected '{' after module name")?;
+        let mut imports = Vec::new();
+        let mut declarations = Vec::new();
+        loop {
+            self.newlines();
+            if self.at_eof() {
+                return Err(self.error("MORVA1003", "unclosed module block"));
+            }
+            if self.at_symbol('}') {
+                self.bump();
+                break;
+            }
+            if self.at_identifier("import") {
+                imports.push(self.import()?);
+            } else if self.current_declaration_kind().is_some() {
+                declarations.push(self.declaration()?);
+            } else {
+                return Err(self.error("MORVA1005", "expected a declaration or an import"));
+            }
+        }
+        Ok(Declaration::Module(Module {
+            name,
+            imports,
+            declarations,
+            span: Span {
+                start: start.start,
+                end: self.previous().span.end,
+            },
+        }))
+    }
+
+    /// `lifecycle Flow for Entity.field { initial A \n final C \n A -> B, C }`.
+    fn lifecycle(&mut self, start: Span, name: Name) -> Result<Declaration, Vec<Diagnostic>> {
+        if !self.at_identifier("for") {
+            return Err(self.error(
+                "MORVA1034",
+                "expected 'for Entity.field' after the lifecycle name",
+            ));
+        }
+        self.bump();
+        let first = self.reference_name("expected the entity field the lifecycle governs")?;
+        let entity_start = first.span;
+        let (target, field) = self.qualified_rest(first)?;
+        let Some((entity, _)) = target.text.rsplit_once('.') else {
+            return Err(vec![Diagnostic::new(
+                "MORVA1034",
+                "a lifecycle governs an entity field, for example Order.status",
+                target.span,
+            )]);
+        };
+        // The entity part ends where the last '.' and field begin.
+        let entity = Name {
+            text: entity.to_owned(),
+            span: Span {
+                start: entity_start.start,
+                end: self.tokens[self.cursor - 3].span.end,
+            },
+        };
+        self.expect_block("expected lifecycle block")?;
+        let mut lifecycle = Lifecycle {
+            name,
+            entity,
+            field,
+            initial_states: Vec::new(),
+            final_states: Vec::new(),
+            transitions: Vec::new(),
+            span: start,
+        };
+        loop {
+            self.newlines();
+            if self.at_eof() {
+                return Err(self.error("MORVA1003", "unclosed lifecycle block"));
+            }
+            if self.at_symbol('}') {
+                self.bump();
+                break;
+            }
+            // `initial` and `final` are contextual: `initial -> Done` is a
+            // transition of a state that happens to have that name.
+            let first = self.reference_name("expected initial, final, or a state")?;
+            if self.at_symbol('-') {
+                let dash = self.bump().span;
+                if !self.at_symbol('>') || self.current().span.start != dash.end {
+                    return Err(self.error("MORVA1035", "expected '->' between states"));
+                }
+                self.bump();
+                for to in self.state_list()? {
+                    lifecycle.transitions.push(Transition {
+                        from: first.clone(),
+                        to,
+                    });
+                }
+            } else if first.text == "initial" {
+                lifecycle.initial_states.extend(self.state_list()?);
+            } else if first.text == "final" {
+                lifecycle.final_states.extend(self.state_list()?);
+            } else {
+                return Err(self.error("MORVA1035", "expected '->' after the state"));
+            }
+            self.line_end("unexpected token after lifecycle item")?;
+        }
+        lifecycle.span = Span {
+            start: start.start,
+            end: self.previous().span.end,
+        };
+        Ok(Declaration::Lifecycle(lifecycle))
+    }
+
+    fn state_list(&mut self) -> Result<Vec<Name>, Vec<Diagnostic>> {
+        let mut states = vec![self.reference_name("expected a state name")?];
+        while self.at_symbol(',') {
+            self.bump();
+            states.push(self.reference_name("expected a state name")?);
+        }
+        Ok(states)
+    }
+
+    fn import(&mut self) -> Result<Import, Vec<Diagnostic>> {
+        let start = self.bump().span;
+        let first = self.reference_name("expected the qualified name to import")?;
+        let (target, last_segment) = self.qualified_rest(first)?;
+        let alias = if self.at_identifier("as") {
+            self.bump();
+            Some(self.declared_name("expected a name after as")?)
+        } else {
+            None
+        };
+        let end = self.previous().span;
+        self.line_end("unexpected token after import")?;
+        Ok(Import {
+            target,
+            alias,
+            last_segment,
+            span: Span::covering(start, end),
+        })
+    }
+
+    /// Continues `first` with `.Name` segments. Returns the dotted name and
+    /// its last segment.
+    fn qualified_rest(&mut self, first: Name) -> Result<(Name, Name), Vec<Diagnostic>> {
+        let mut full = first.clone();
+        let mut last = first;
+        while self.at_symbol('.') {
+            self.bump();
+            last = self.reference_name("expected a name after '.'")?;
+            full.text.push('.');
+            full.text.push_str(&last.text);
+            full.span = Span::covering(full.span, last.span);
+        }
+        Ok((full, last))
+    }
+
+    /// A reference to a declaration, optionally qualified by its modules.
+    fn qualified_name(&mut self, message: &str) -> Result<Name, Vec<Diagnostic>> {
+        let first = self.reference_name(message)?;
+        Ok(self.qualified_rest(first)?.0)
     }
 
     fn declaration(&mut self) -> Result<Declaration, Vec<Diagnostic>> {
@@ -96,6 +269,8 @@ impl Parser {
         let name = self.declared_name(&format!("missing name after {kind}"))?;
         match kind.as_str() {
             "system" => self.system(kind_token.span, name),
+            "module" => self.module(kind_token.span, name),
+            "lifecycle" => self.lifecycle(kind_token.span, name),
             "entity" => self.entity(kind_token.span, name),
             "enum" => self.enumeration(kind_token.span, name),
             "action" => self.action(kind_token.span, name),
@@ -360,7 +535,7 @@ impl Parser {
                 self.bump();
                 break;
             }
-            handlers.push(self.reference_name("expected a handler action name")?);
+            handlers.push(self.qualified_name("expected a handler action name")?);
             if self.at_symbol(',') {
                 self.bump();
             } else if !self.at_newline() && !self.at_symbol('}') {
@@ -421,7 +596,7 @@ impl Parser {
 
     fn run_item(&mut self) -> Result<Run, Vec<Diagnostic>> {
         let start = self.bump().span;
-        let action = self.reference_name("expected an action name after run")?;
+        let action = self.qualified_name("expected an action name after run")?;
         self.expect_symbol('(', "MORVA1022", "expected '(' after run action")?;
         let mut arguments = Vec::new();
         self.newlines();
@@ -811,7 +986,8 @@ impl Parser {
         }
     }
 
-    /// `sum(x in source where p ..., value)` or `count(x in source where p ...)`.
+    /// `sum(x in source where p ..., value)`, `count(x in source where p ...)`,
+    /// `forall(x in source where p ..., q)` or `exists(x in source where p ...)`.
     fn aggregate(&mut self) -> Result<Expr, Vec<Diagnostic>> {
         let function_name = self.reference_name("expected an aggregate")?;
         let function = AggregateFunction::from_name(&function_name.text).expect("checked");
@@ -832,7 +1008,16 @@ impl Parser {
                 self.bump();
                 Some(Box::new(self.additive()?))
             }
-            AggregateFunction::Count => None,
+            AggregateFunction::ForAll => {
+                if !self.at_symbol(',') {
+                    return Err(
+                        self.error("MORVA1029", "forall needs ', predicate' after the rows")
+                    );
+                }
+                self.bump();
+                Some(Box::new(self.expression()?))
+            }
+            AggregateFunction::Count | AggregateFunction::Exists => None,
         };
         if !self.at_symbol(')') {
             return Err(self.error("MORVA1026", "expected ')' to close the aggregate"));
@@ -1045,7 +1230,7 @@ impl Parser {
         if name.text == "List" && self.at_symbol('<') {
             // `List<Entry>` is one type name; the checker resolves the entity.
             self.bump();
-            let element = self.reference_name("expected an entity name in List<...>")?;
+            let element = self.qualified_name("expected an entity name in List<...>")?;
             if !self.at_symbol('>') {
                 return Err(self.error("MORVA1020", "expected '>' after the List element type"));
             }
@@ -1056,7 +1241,7 @@ impl Parser {
             });
         }
         if name.text != "Money" || !self.at_symbol('<') {
-            return Ok(name);
+            return Ok(self.qualified_rest(name)?.0);
         }
         // `Money<PHP>` is one type name; the checker validates the currency.
         self.bump();

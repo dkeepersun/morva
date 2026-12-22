@@ -303,6 +303,7 @@ struct Model<'a> {
     scenarios: HashMap<&'a str, Vec<&'a Scenario>>,
     entities: HashMap<&'a str, Vec<&'a Entity>>,
     enums: HashMap<&'a str, Vec<&'a Enum>>,
+    lifecycles: crate::semantic::LifecycleIndex<'a>,
 }
 
 struct Binding<'a> {
@@ -341,21 +342,44 @@ pub fn simulate_with_mode(
     if let Some(diagnostic) = crate::check(document).into_iter().next() {
         return Err(diagnostic);
     }
+    let qualified = crate::qualified(document);
+    let document = qualified.as_ref();
     let mut model = Model {
         actions: HashMap::new(),
         dispatches: HashMap::new(),
         scenarios: HashMap::new(),
         entities: HashMap::new(),
         enums: HashMap::new(),
+        lifecycles: HashMap::new(),
     };
     collect_model(&document.declarations, &mut model);
-    let scenarios = model.scenarios.get(scenario_name).ok_or_else(|| {
-        Diagnostic::new(
-            "MORVA4001",
-            format!("unknown scenario '{scenario_name}'"),
-            document.span,
-        )
-    })?;
+    crate::semantic::collect_lifecycles(&document.declarations, &mut model.lifecycles);
+    // A scenario in a module may be selected by its short name while only one
+    // module declares it.
+    let candidates =
+        crate::resolve::qualified_candidates(model.scenarios.keys().copied(), scenario_name);
+    let selected = match (model.scenarios.get(scenario_name), candidates.as_slice()) {
+        (Some(scenarios), _) => scenarios,
+        (None, [only]) => &model.scenarios[only],
+        (None, []) => {
+            return Err(Diagnostic::new(
+                "MORVA4001",
+                format!("unknown scenario '{scenario_name}'"),
+                document.span,
+            ));
+        }
+        (None, many) => {
+            return Err(Diagnostic::new(
+                "MORVA4001",
+                format!(
+                    "scenario '{scenario_name}' is ambiguous; use one of {}",
+                    many.join(", ")
+                ),
+                model.scenarios[many[1]][0].name.span,
+            ));
+        }
+    };
+    let scenarios = selected;
     if scenarios.len() != 1 {
         return Err(Diagnostic::new(
             "MORVA4001",
@@ -892,6 +916,10 @@ fn run_step<'a>(
     }
     step_pass(&mut step, SimulationPhase::Effects);
 
+    if let Err(error) = check_transitions(action, &bindings, &step, model) {
+        return step_fail(step, SimulationPhase::FinalInvariants, error);
+    }
+
     for expression in action_predicates(action, &[ClauseKind::Invariant]) {
         if let Err(error) = require_true(expression, &action_context, &step.state, model) {
             return step_fail(step, SimulationPhase::FinalInvariants, error);
@@ -926,6 +954,59 @@ fn run_step<'a>(
     }
     step_pass(&mut step, SimulationPhase::Expects);
     step
+}
+
+/// Compares every written lifecycle field before and after the whole action,
+/// so intermediate effect values are not transitions of their own.
+fn check_transitions(
+    action: &Action,
+    bindings: &[Binding<'_>],
+    step: &StepReport,
+    model: &Model<'_>,
+) -> Result<(), RuntimeError> {
+    // The last write to a field decides its final value and the error span.
+    let mut writes: Vec<(String, &Assignment, &Lifecycle)> = Vec::new();
+    for assignment in action_effects(action) {
+        let Some(binding) = bindings
+            .iter()
+            .find(|binding| binding.parameter.name.text == assignment.target.segments[0].text)
+        else {
+            continue;
+        };
+        let Some((path, field)) = action_field(&assignment.target, bindings) else {
+            continue;
+        };
+        if let Some(lifecycle) = model
+            .lifecycles
+            .get(&(binding.entity.name.text.as_str(), field.name.text.as_str()))
+        {
+            writes.retain(|(known, _, _)| *known != path);
+            writes.push((path, assignment, lifecycle));
+        }
+    }
+    for (path, assignment, lifecycle) in writes {
+        let Some(Value::Enum { member: after, .. }) = step.state.get(&path) else {
+            continue;
+        };
+        let message = match step.initial.get(&path) {
+            Some(Value::Enum { member: before, .. }) if !lifecycle.allows(before, after) => {
+                format!(
+                    "lifecycle '{}' does not allow '{path}' to change from {before} to {after}",
+                    lifecycle.name.text
+                )
+            }
+            None if !lifecycle.is_initial(after) => format!(
+                "lifecycle '{}' does not allow '{path}' to start in {after}; it had no value before this step",
+                lifecycle.name.text
+            ),
+            _ => continue,
+        };
+        return Err(RuntimeError {
+            message,
+            span: assignment.span,
+        });
+    }
+    Ok(())
 }
 
 /// Committed key uses within one scenario: (run target, key) to the
@@ -1588,7 +1669,11 @@ fn business_date(seconds: i64, offset_minutes: i64, cutoff_minutes: i64) -> Resu
     numeric::checked_date(shifted.div_euclid(86_400))
 }
 
-/// Sums or counts the rows of a list whose every filter holds.
+/// Folds the rows of a list whose every filter holds.
+///
+/// Rows are visited in list order. `forall` stops at the first row that breaks
+/// its predicate and `exists` at the first selected row, so an empty selection
+/// is `true` for `forall` and `false` for `exists`.
 #[allow(clippy::too_many_arguments)]
 fn evaluate_aggregate(
     function: AggregateFunction,
@@ -1609,6 +1694,8 @@ fn evaluate_aggregate(
     };
     let mut total = match (function, value) {
         (AggregateFunction::Count, _) => Value::Integer(0),
+        (AggregateFunction::ForAll, _) => Value::Boolean(true),
+        (AggregateFunction::Exists, _) => Value::Boolean(false),
         (AggregateFunction::Sum, Some(value)) => {
             let ExprKind::Path(path) = &value.kind else {
                 unreachable!("checker requires a row field");
@@ -1657,6 +1744,21 @@ fn evaluate_aggregate(
         }
         if !selected {
             continue;
+        }
+        if function == AggregateFunction::Exists {
+            return Ok(Value::Boolean(true));
+        }
+        if let (AggregateFunction::ForAll, Some(predicate)) = (function, value) {
+            match evaluate_value(predicate, None, &row, state, model)? {
+                Value::Boolean(true) => continue,
+                Value::Boolean(false) => return Ok(Value::Boolean(false)),
+                _ => {
+                    return Err(RuntimeError {
+                        message: "forall predicate must evaluate to Boolean".to_owned(),
+                        span: predicate.span,
+                    });
+                }
+            }
         }
         let addend = match value {
             Some(value) => evaluate_value(value, None, &row, state, model)?,
@@ -2000,6 +2102,7 @@ mod tests {
             scenarios: HashMap::new(),
             entities: HashMap::new(),
             enums: HashMap::new(),
+            lifecycles: HashMap::new(),
         };
 
         let error = evaluate_binary(
@@ -2028,6 +2131,7 @@ mod tests {
             scenarios: HashMap::new(),
             entities: HashMap::new(),
             enums: HashMap::new(),
+            lifecycles: HashMap::new(),
         };
         let integer = Name {
             text: "Integer".to_owned(),

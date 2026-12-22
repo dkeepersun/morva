@@ -11,17 +11,23 @@ use std::collections::HashMap;
 use crate::analysis::{self, NoticeKind};
 use crate::ast::*;
 use crate::json::Json;
+use crate::resolve::short_name;
 use crate::semantic::{self, ResolvedType, TypeIndex};
 use crate::sha256;
 
 pub const PROTOCOL_NAME: &str = "morva.checked-semantics";
 pub const PROTOCOL_VERSION: u64 = 1;
-pub const PROTOCOL_CAPABILITIES: [&str; 5] = [
+pub const PROTOCOL_CAPABILITIES: [&str; 10] = [
     "morva.sources.inline",
     "morva.locations.byte-range",
     "morva.findings.v1",
     "morva.coverage.v1",
     "morva.checked-model.v1",
+    "morva.modules.v1",
+    "morva.lifecycle.v1",
+    "morva.dispatch.v1",
+    "morva.multi-run.v1",
+    "morva.values.v1",
 ];
 pub const PROTOCOL_LANGUAGE: &str = "morva";
 pub const PROTOCOL_LANGUAGE_VERSION: &str = "0.1";
@@ -151,9 +157,23 @@ pub struct ProtocolResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeRef {
-    Builtin { name: &'static str },
-    Enum { semantic_key: String },
-    Entity { semantic_key: String },
+    Builtin {
+        name: &'static str,
+    },
+    Enum {
+        semantic_key: String,
+    },
+    Entity {
+        semantic_key: String,
+    },
+    /// An amount in minor units of one currency.
+    Money {
+        currency: String,
+    },
+    /// A list of entity rows, by the entity's semantic key.
+    List {
+        element_semantic_key: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,8 +201,50 @@ pub struct SystemNode {
 pub enum DeclarationNode {
     Enum(EnumNode),
     Entity(EntityNode),
+    Lifecycle(LifecycleNode),
     Action(ActionNode),
+    Dispatch(DispatchNode),
     Scenario(ScenarioNode),
+}
+
+/// One enum member named by a lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateRefNode {
+    pub member_semantic_key: String,
+    pub location: ProtocolLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleNode {
+    pub node_id: String,
+    pub semantic_key: String,
+    pub name: String,
+    pub location: ProtocolLocation,
+    pub container_path: Vec<ContainerRef>,
+    pub entity_semantic_key: String,
+    pub field_semantic_key: String,
+    pub enum_semantic_key: String,
+    pub initial_states: Vec<StateRefNode>,
+    pub final_states: Vec<StateRefNode>,
+    pub transitions: Vec<(StateRefNode, StateRefNode)>,
+}
+
+/// A dispatch runs the one handler whose `requires` all hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchNode {
+    pub node_id: String,
+    pub semantic_key: String,
+    pub name: String,
+    pub location: ProtocolLocation,
+    pub container_path: Vec<ContainerRef>,
+    pub parameters: Vec<ParameterNode>,
+    pub handlers: Vec<HandlerNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerNode {
+    pub action_semantic_key: String,
+    pub location: ProtocolLocation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +295,14 @@ pub struct ActionNode {
     pub container_path: Vec<ContainerRef>,
     pub parameters: Vec<ParameterNode>,
     pub clauses: Vec<ClauseNode>,
+    pub idempotency: Option<IdempotencyNode>,
+}
+
+/// `idempotency key p.a, p.b`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyNode {
+    pub keys: Vec<PathExpressionNode>,
+    pub location: ProtocolLocation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +311,8 @@ pub struct ParameterNode {
     pub semantic_key: String,
     pub name: String,
     pub location: ProtocolLocation,
-    pub action_semantic_key: String,
+    /// The action or dispatch that declares the parameter.
+    pub owner_semantic_key: String,
     pub parameter_type: TypeRef,
 }
 
@@ -280,6 +351,11 @@ pub enum PathRootNode {
         name: String,
         instance_type: TypeRef,
     },
+    /// The row name bound by an enclosing aggregate or quantifier.
+    Row {
+        name: String,
+        row_type: TypeRef,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +392,55 @@ pub enum ExpressionNode {
         resolved_type: TypeRef,
         location: ProtocolLocation,
     },
+    /// The exact decimal text, for example `-0.25`.
+    Decimal {
+        value: String,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
+    /// The unescaped text.
+    String {
+        value: String,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
+    /// The entity instances given to a list field.
+    InstanceList {
+        items: Vec<InstanceRefNode>,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
     Path(PathExpressionNode),
+    Negate {
+        operand: Box<ExpressionNode>,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
+    Arithmetic {
+        operator: &'static str,
+        left: Box<ExpressionNode>,
+        right: Box<ExpressionNode>,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
+    Call {
+        function: String,
+        arguments: Vec<ExpressionNode>,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
+    /// `sum`, `count`, `forall` or `exists` over the rows of a list.
+    Aggregate {
+        function: &'static str,
+        row: String,
+        row_type: TypeRef,
+        source: Box<PathExpressionNode>,
+        filters: Vec<ExpressionNode>,
+        /// The summed field of `sum`, the predicate of `forall`.
+        value: Option<Box<ExpressionNode>>,
+        resolved_type: TypeRef,
+        location: ProtocolLocation,
+    },
     Binary {
         operator: &'static str,
         left: Box<ExpressionNode>,
@@ -337,9 +461,58 @@ pub enum ExpressionNode {
     },
 }
 
+impl ExpressionNode {
+    pub fn resolved_type(&self) -> &TypeRef {
+        match self {
+            Self::Path(path) => &path.resolved_type,
+            Self::Integer { resolved_type, .. }
+            | Self::Boolean { resolved_type, .. }
+            | Self::EnumMember { resolved_type, .. }
+            | Self::Decimal { resolved_type, .. }
+            | Self::String { resolved_type, .. }
+            | Self::InstanceList { resolved_type, .. }
+            | Self::Negate { resolved_type, .. }
+            | Self::Arithmetic { resolved_type, .. }
+            | Self::Call { resolved_type, .. }
+            | Self::Aggregate { resolved_type, .. }
+            | Self::Binary { resolved_type, .. }
+            | Self::Not { resolved_type, .. }
+            | Self::Or { resolved_type, .. } => resolved_type,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRefNode {
+    pub name: String,
+    pub location: ProtocolLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunArgumentBinding {
+    /// An entity instance of the scenario.
+    Instance(String),
+    /// A constant for a scalar or enum parameter.
+    Value(Box<ExpressionNode>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunTargetNode {
+    Action { semantic_key: String },
+    Dispatch { semantic_key: String },
+}
+
+impl RunTargetNode {
+    fn semantic_key(&self) -> &str {
+        match self {
+            Self::Action { semantic_key } | Self::Dispatch { semantic_key } => semantic_key,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgumentNode {
-    pub name: String,
+    pub binding: RunArgumentBinding,
     pub parameter_semantic_key: String,
     pub argument_type: TypeRef,
     pub location: ProtocolLocation,
@@ -352,7 +525,7 @@ pub enum ScenarioItemNode {
         location: ProtocolLocation,
     },
     Run {
-        action_semantic_key: String,
+        target: RunTargetNode,
         arguments: Vec<RunArgumentNode>,
         location: ProtocolLocation,
     },
@@ -496,8 +669,8 @@ fn coverage_details(kind: &NoticeKind) -> CoverageDetails {
 fn analyzed_result(document: &Document) -> Result<ProtocolResult, ProtocolBuildError> {
     let report = analysis::analyze(document);
     let mut findings = Vec::new();
-    // Non-linear arithmetic is modeled (protocol v1 rejects arithmetic during
-    // projection anyway), so only unmodeled notices are coverage findings.
+    // Non-linear arithmetic is modeled and projected like any expression, so
+    // only unmodeled notices are coverage findings.
     let report_findings = report
         .findings()
         .into_iter()
@@ -560,9 +733,31 @@ fn analyzed_result(document: &Document) -> Result<ProtocolResult, ProtocolBuildE
 }
 
 struct Projector<'a> {
-    index: TypeIndex<'a>,
-    actions: HashMap<&'a str, &'a Action>,
+    index: &'a TypeIndex<'a>,
+    targets: HashMap<&'a str, RunTarget<'a>>,
     next_node: usize,
+}
+
+/// What a scenario `run` can name.
+#[derive(Clone, Copy)]
+struct RunTarget<'a> {
+    dispatch: bool,
+    name: &'a str,
+    parameters: &'a [Parameter],
+}
+
+impl RunTarget<'_> {
+    fn node(self) -> RunTargetNode {
+        if self.dispatch {
+            RunTargetNode::Dispatch {
+                semantic_key: format!("dispatch:{}", self.name),
+            }
+        } else {
+            RunTargetNode::Action {
+                semantic_key: format!("action:{}", self.name),
+            }
+        }
+    }
 }
 
 fn projection_error(message: impl Into<String>) -> ProtocolBuildError {
@@ -590,50 +785,60 @@ impl<'a> Projector<'a> {
             ResolvedType::Entity(entity) => TypeRef::Entity {
                 semantic_key: format!("entity:{}", entity.name.text),
             },
-            // Unreachable in a successful projection: `named_type` rejects
-            // Money before any reference is typed.
-            ResolvedType::Money(_) => TypeRef::Builtin { name: "Money" },
-            ResolvedType::List(_) => TypeRef::Builtin { name: "List" },
+            ResolvedType::Money(currency) => TypeRef::Money {
+                currency: currency.as_str().to_owned(),
+            },
+            ResolvedType::List(entity) => TypeRef::List {
+                element_semantic_key: format!("entity:{}", entity.name.text),
+            },
         }
     }
 
     fn named_type(&self, name: &Name) -> Result<ResolvedType<'a>, ProtocolBuildError> {
-        match semantic::resolve_type(name, &self.index) {
-            Some(ResolvedType::Money(_) | ResolvedType::List(_))
-            | Some(ResolvedType::Builtin(semantic::BuiltinType::Date)) => {
-                Err(projection_error(format!(
-                    "type '{}' is not projected by checked-semantics protocol v1",
-                    name.text
-                )))
-            }
-            Some(resolved) => Ok(resolved),
-            None => Err(projection_error(format!("unresolved type '{}'", name.text))),
-        }
+        semantic::resolve_type(name, self.index)
+            .ok_or_else(|| projection_error(format!("unresolved type '{}'", name.text)))
     }
 }
 
 #[derive(Clone, Copy)]
-enum ExpressionScope<'a, 'b> {
-    Action {
-        action_name: &'b str,
-        parameters: &'a [Parameter],
-    },
-    Entity {
-        semantic_key: &'b str,
-        entity: &'a Entity,
-    },
-    Scenario {
-        instances: &'b HashMap<&'a str, &'a Entity>,
-    },
+enum ScopeOwner<'s> {
+    /// An action or dispatch, by qualified name.
+    Parameters(&'s str),
+    Entity(&'s str),
+    Scenario,
 }
 
-enum OperandShape<'a> {
-    Literal,
-    Typed(ResolvedType<'a>),
-    Unbound,
+/// The names an expression can see, in the checker's own representation, so
+/// that types come from the checker instead of being derived again here.
+#[derive(Clone)]
+struct Scope<'s> {
+    owner: ScopeOwner<'s>,
+    fields: HashMap<&'s str, &'s Field>,
+    parameters: HashMap<&'s str, &'s Parameter>,
+    /// Row names bound by enclosing aggregates; also in `parameters`.
+    rows: Vec<&'s str>,
+}
+
+impl<'s> Scope<'s> {
+    fn new(owner: ScopeOwner<'s>, fields: &'s [Field], parameters: &'s [Parameter]) -> Self {
+        Self {
+            owner,
+            fields: fields
+                .iter()
+                .map(|field| (field.name.text.as_str(), field))
+                .collect(),
+            parameters: parameters
+                .iter()
+                .map(|parameter| (parameter.name.text.as_str(), parameter))
+                .collect(),
+            rows: Vec::new(),
+        }
+    }
 }
 
 fn project_model(document: &Document) -> Result<CheckedModel, ProtocolBuildError> {
+    let qualified = crate::qualified(document);
+    let document = qualified.as_ref();
     let system = document
         .declarations
         .iter()
@@ -642,11 +847,12 @@ fn project_model(document: &Document) -> Result<CheckedModel, ProtocolBuildError
             _ => None,
         })
         .ok_or_else(|| projection_error("checked document has no top-level system"))?;
-    let mut actions = HashMap::new();
-    collect_actions(&document.declarations, &mut actions);
+    let mut targets = HashMap::new();
+    collect_targets(&document.declarations, &mut targets);
+    let index = semantic::build_type_index(document);
     let mut projector = Projector {
-        index: semantic::build_type_index(document),
-        actions,
+        index: &index,
+        targets,
         next_node: 0,
     };
     let node_id = projector.node_id();
@@ -664,15 +870,27 @@ fn project_model(document: &Document) -> Result<CheckedModel, ProtocolBuildError
     })
 }
 
-fn collect_actions<'a>(
+fn collect_targets<'a>(
     declarations: &'a [Declaration],
-    actions: &mut HashMap<&'a str, &'a Action>,
+    targets: &mut HashMap<&'a str, RunTarget<'a>>,
 ) {
     for declaration in declarations {
-        if let Declaration::Action(action) = declaration {
-            actions.insert(action.name.text.as_str(), action);
+        let target = match declaration {
+            Declaration::Action(action) => Some((false, &action.name, &action.parameters)),
+            Declaration::Dispatch(dispatch) => Some((true, &dispatch.name, &dispatch.parameters)),
+            _ => None,
+        };
+        if let Some((dispatch, name, parameters)) = target {
+            targets.insert(
+                name.text.as_str(),
+                RunTarget {
+                    dispatch,
+                    name: &name.text,
+                    parameters,
+                },
+            );
         }
-        collect_actions(declaration.declarations(), actions);
+        collect_targets(declaration.declarations(), targets);
     }
 }
 
@@ -688,10 +906,19 @@ impl<'a> Projector<'a> {
                 Declaration::Container(container) => {
                     container_path.push(ContainerRef {
                         container_kind: container.kind.clone(),
-                        name: container.name.text.clone(),
+                        name: short_name(&container.name.text).to_owned(),
                         location: source_location(container.name.span),
                     });
                     self.declarations(&container.declarations, container_path, output)?;
+                    container_path.pop();
+                }
+                Declaration::Module(module) => {
+                    container_path.push(ContainerRef {
+                        container_kind: "module".to_owned(),
+                        name: short_name(&module.name.text).to_owned(),
+                        location: source_location(module.name.span),
+                    });
+                    self.declarations(&module.declarations, container_path, output)?;
                     container_path.pop();
                 }
                 Declaration::Enum(enumeration) => {
@@ -714,11 +941,15 @@ impl<'a> Projector<'a> {
                         self.scenario_node(scenario, container_path)?,
                     ));
                 }
+                Declaration::Lifecycle(lifecycle) => {
+                    output.push(DeclarationNode::Lifecycle(
+                        self.lifecycle_node(lifecycle, container_path)?,
+                    ));
+                }
                 Declaration::Dispatch(dispatch) => {
-                    return Err(projection_error(format!(
-                        "dispatch '{}' is not representable in checked-semantics v1",
-                        dispatch.name.text
-                    )));
+                    output.push(DeclarationNode::Dispatch(
+                        self.dispatch_node(dispatch, container_path)?,
+                    ));
                 }
                 Declaration::System(_) => {
                     return Err(projection_error("nested system in a checked document"));
@@ -749,11 +980,102 @@ impl<'a> Projector<'a> {
         Ok(EnumNode {
             node_id,
             semantic_key,
-            name: enumeration.name.text.clone(),
+            name: short_name(&enumeration.name.text).to_owned(),
             location: source_location(enumeration.span),
             container_path: container_path.to_vec(),
             members,
         })
+    }
+
+    fn lifecycle_node(
+        &mut self,
+        lifecycle: &'a Lifecycle,
+        container_path: &[ContainerRef],
+    ) -> Result<LifecycleNode, ProtocolBuildError> {
+        let governed = match semantic::resolve_type(&lifecycle.entity, self.index) {
+            Some(ResolvedType::Entity(entity)) => entity
+                .fields
+                .iter()
+                .find(|field| field.name.text == lifecycle.field.text)
+                .and_then(|field| semantic::resolve_type(&field.type_name, self.index)),
+            _ => None,
+        };
+        let Some(ResolvedType::Enum(enumeration)) = governed else {
+            return Err(projection_error(format!(
+                "lifecycle '{}' does not govern an enum field",
+                lifecycle.name.text
+            )));
+        };
+        let state = |name: &Name| StateRefNode {
+            member_semantic_key: format!("enum_member:{}.{}", enumeration.name.text, name.text),
+            location: source_location(name.span),
+        };
+        Ok(LifecycleNode {
+            node_id: self.node_id(),
+            semantic_key: format!("lifecycle:{}", lifecycle.name.text),
+            name: short_name(&lifecycle.name.text).to_owned(),
+            location: source_location(lifecycle.span),
+            container_path: container_path.to_vec(),
+            entity_semantic_key: format!("entity:{}", lifecycle.entity.text),
+            field_semantic_key: format!("field:{}.{}", lifecycle.entity.text, lifecycle.field.text),
+            enum_semantic_key: format!("enum:{}", enumeration.name.text),
+            initial_states: lifecycle.initial_states.iter().map(state).collect(),
+            final_states: lifecycle.final_states.iter().map(state).collect(),
+            transitions: lifecycle
+                .transitions
+                .iter()
+                .map(|transition| (state(&transition.from), state(&transition.to)))
+                .collect(),
+        })
+    }
+
+    fn dispatch_node(
+        &mut self,
+        dispatch: &'a Dispatch,
+        container_path: &[ContainerRef],
+    ) -> Result<DispatchNode, ProtocolBuildError> {
+        let semantic_key = format!("dispatch:{}", dispatch.name.text);
+        let node_id = self.node_id();
+        let parameters =
+            self.parameter_nodes(&dispatch.name.text, &semantic_key, &dispatch.parameters)?;
+        Ok(DispatchNode {
+            node_id,
+            semantic_key,
+            name: short_name(&dispatch.name.text).to_owned(),
+            location: source_location(dispatch.span),
+            container_path: container_path.to_vec(),
+            parameters,
+            handlers: dispatch
+                .handlers
+                .iter()
+                .map(|handler| HandlerNode {
+                    action_semantic_key: format!("action:{}", handler.text),
+                    location: source_location(handler.span),
+                })
+                .collect(),
+        })
+    }
+
+    fn parameter_nodes(
+        &mut self,
+        owner: &str,
+        owner_semantic_key: &str,
+        parameters: &'a [Parameter],
+    ) -> Result<Vec<ParameterNode>, ProtocolBuildError> {
+        parameters
+            .iter()
+            .map(|parameter| {
+                let resolved = self.named_type(&parameter.type_name)?;
+                Ok(ParameterNode {
+                    node_id: self.node_id(),
+                    semantic_key: format!("parameter:{owner}.{}", parameter.name.text),
+                    name: parameter.name.text.clone(),
+                    location: source_location(parameter.span),
+                    owner_semantic_key: owner_semantic_key.to_owned(),
+                    parameter_type: self.type_ref(resolved),
+                })
+            })
+            .collect()
     }
 
     fn entity_node(
@@ -774,18 +1096,15 @@ impl<'a> Projector<'a> {
                 field_type: self.type_ref(resolved),
             });
         }
-        let scope = ExpressionScope::Entity {
-            semantic_key: &semantic_key,
-            entity,
-        };
+        let scope = Scope::new(ScopeOwner::Entity(&semantic_key), &entity.fields, &[]);
         let mut invariants = Vec::new();
         for invariant in &entity.invariants {
-            invariants.push(self.expression(invariant, None, scope)?);
+            invariants.push(self.expression(invariant, None, &scope)?);
         }
         Ok(EntityNode {
             node_id,
             semantic_key,
-            name: entity.name.text.clone(),
+            name: short_name(&entity.name.text).to_owned(),
             location: source_location(entity.span),
             container_path: container_path.to_vec(),
             fields,
@@ -800,22 +1119,13 @@ impl<'a> Projector<'a> {
     ) -> Result<ActionNode, ProtocolBuildError> {
         let semantic_key = format!("action:{}", action.name.text);
         let node_id = self.node_id();
-        let mut parameters = Vec::new();
-        for parameter in &action.parameters {
-            let resolved = self.named_type(&parameter.type_name)?;
-            parameters.push(ParameterNode {
-                node_id: self.node_id(),
-                semantic_key: format!("parameter:{}.{}", action.name.text, parameter.name.text),
-                name: parameter.name.text.clone(),
-                location: source_location(parameter.span),
-                action_semantic_key: semantic_key.clone(),
-                parameter_type: self.type_ref(resolved),
-            });
-        }
-        let scope = ExpressionScope::Action {
-            action_name: &action.name.text,
-            parameters: &action.parameters,
-        };
+        let parameters =
+            self.parameter_nodes(&action.name.text, &semantic_key, &action.parameters)?;
+        let scope = Scope::new(
+            ScopeOwner::Parameters(&action.name.text),
+            &[],
+            &action.parameters,
+        );
         let mut clauses = Vec::new();
         for clause in &action.clauses {
             let (clause_kind, state_phase) = match clause.kind {
@@ -828,10 +1138,10 @@ impl<'a> Projector<'a> {
             for expression in &clause.expressions {
                 expressions.push(match expression {
                     ClauseExpression::Predicate(expression) => {
-                        ClauseExpressionNode::Predicate(self.expression(expression, None, scope)?)
+                        ClauseExpressionNode::Predicate(self.expression(expression, None, &scope)?)
                     }
                     ClauseExpression::Assignment(assignment) => ClauseExpressionNode::Assignment(
-                        Box::new(self.assignment(assignment, scope)?),
+                        Box::new(self.assignment(assignment, &scope)?),
                     ),
                 });
             }
@@ -842,14 +1152,26 @@ impl<'a> Projector<'a> {
                 location: source_location(clause.span),
             });
         }
+        let idempotency = match &action.idempotency {
+            None => None,
+            Some(idempotency) => Some(IdempotencyNode {
+                keys: idempotency
+                    .keys
+                    .iter()
+                    .map(|key| Ok(self.path_expression(key, key.span, &scope)?.0))
+                    .collect::<Result<_, ProtocolBuildError>>()?,
+                location: source_location(idempotency.span),
+            }),
+        };
         Ok(ActionNode {
             node_id,
             semantic_key,
-            name: action.name.text.clone(),
+            name: short_name(&action.name.text).to_owned(),
             location: source_location(action.span),
             container_path: container_path.to_vec(),
             parameters,
             clauses,
+            idempotency,
         })
     }
 
@@ -858,72 +1180,29 @@ impl<'a> Projector<'a> {
         scenario: &'a Scenario,
         container_path: &[ContainerRef],
     ) -> Result<ScenarioNode, ProtocolBuildError> {
-        let runs = scenario
-            .items
-            .iter()
-            .filter(|item| matches!(item, ScenarioItem::Run(_)))
-            .count();
-        if runs > 1 {
-            return Err(projection_error(format!(
-                "multi-run scenario '{}' is not representable in checked-semantics v1",
-                scenario.name.text
-            )));
-        }
-        let run = scenario
-            .items
-            .iter()
-            .find_map(|item| match item {
-                ScenarioItem::Run(run) => Some(run),
-                _ => None,
-            })
-            .ok_or_else(|| projection_error("checked scenario has no run item"))?;
-        let action = *self
-            .actions
-            .get(run.action.text.as_str())
-            .ok_or_else(|| projection_error(format!("unresolved action '{}'", run.action.text)))?;
-        let mut instances: HashMap<&'a str, &'a Entity> = HashMap::new();
-        let mut arguments = Vec::new();
-        for (argument, parameter) in run.arguments.iter().zip(&action.parameters) {
-            let RunArgument::Instance(argument) = argument else {
-                return Err(projection_error(
-                    "scalar run arguments are not projected by checked-semantics protocol v1",
-                ));
-            };
-            let resolved = self.named_type(&parameter.type_name)?;
-            let ResolvedType::Entity(entity) = resolved else {
-                return Err(projection_error(format!(
-                    "run argument '{}' does not bind an entity parameter",
-                    argument.text
-                )));
-            };
-            instances.insert(argument.text.as_str(), entity);
-            arguments.push(RunArgumentNode {
-                name: argument.text.clone(),
-                parameter_semantic_key: format!(
-                    "parameter:{}.{}",
-                    action.name.text, parameter.name.text
-                ),
-                argument_type: self.type_ref(resolved),
-                location: source_location(argument.span),
-            });
-        }
-        let scope = ExpressionScope::Scenario {
-            instances: &instances,
-        };
+        let instances = self.scenario_instances(scenario)?;
+        let scope = Scope::new(ScopeOwner::Scenario, &[], &instances);
         let mut items = Vec::new();
         for item in &scenario.items {
             items.push(match item {
                 ScenarioItem::Given(assignment) => ScenarioItemNode::Given {
-                    assignment: Box::new(self.assignment(assignment, scope)?),
+                    assignment: Box::new(self.assignment(assignment, &scope)?),
                     location: source_location(assignment.span),
                 },
-                ScenarioItem::Run(run) => ScenarioItemNode::Run {
-                    action_semantic_key: format!("action:{}", action.name.text),
-                    arguments: arguments.clone(),
-                    location: source_location(run.span),
-                },
+                ScenarioItem::Run(run) => {
+                    let target = self.run_target(run)?;
+                    let mut arguments = Vec::new();
+                    for (argument, parameter) in run.arguments.iter().zip(target.parameters) {
+                        arguments.push(self.run_argument(argument, parameter, target, &scope)?);
+                    }
+                    ScenarioItemNode::Run {
+                        target: target.node(),
+                        arguments,
+                        location: source_location(run.span),
+                    }
+                }
                 ScenarioItem::Expect(expression) => ScenarioItemNode::Expect {
-                    expression: self.expression(expression, None, scope)?,
+                    expression: self.expression(expression, None, &scope)?,
                     location: source_location(expression.span),
                 },
             });
@@ -931,27 +1210,104 @@ impl<'a> Projector<'a> {
         Ok(ScenarioNode {
             node_id: self.node_id(),
             semantic_key: format!("scenario:{}", scenario.name.text),
-            name: scenario.name.text.clone(),
+            name: short_name(&scenario.name.text).to_owned(),
             location: source_location(scenario.span),
             container_path: container_path.to_vec(),
             items,
         })
     }
 
+    fn run_target(&self, run: &Run) -> Result<RunTarget<'a>, ProtocolBuildError> {
+        self.targets
+            .get(run.action.text.as_str())
+            .copied()
+            .ok_or_else(|| projection_error(format!("unresolved run target '{}'", run.action.text)))
+    }
+
+    /// Every entity instance of a scenario, whether a run names it or only a
+    /// given list does, as the typed names its expressions can use.
+    fn scenario_instances(
+        &self,
+        scenario: &'a Scenario,
+    ) -> Result<Vec<Parameter>, ProtocolBuildError> {
+        let mut entities: HashMap<&str, &Entity> = HashMap::new();
+        for item in &scenario.items {
+            let ScenarioItem::Run(run) = item else {
+                continue;
+            };
+            for (argument, parameter) in run.arguments.iter().zip(self.run_target(run)?.parameters)
+            {
+                if let (RunArgument::Instance(name), ResolvedType::Entity(entity)) =
+                    (argument, self.named_type(&parameter.type_name)?)
+                {
+                    entities.insert(name.text.as_str(), entity);
+                }
+            }
+        }
+        semantic::bind_list_rows(scenario, &mut entities, self.index, &mut Vec::new());
+        Ok(entities
+            .into_iter()
+            .map(|(name, entity)| typed_name(name, entity))
+            .collect())
+    }
+
+    fn run_argument(
+        &self,
+        argument: &RunArgument,
+        parameter: &Parameter,
+        target: RunTarget<'_>,
+        scope: &Scope<'_>,
+    ) -> Result<RunArgumentNode, ProtocolBuildError> {
+        let resolved = self.named_type(&parameter.type_name)?;
+        let (binding, span) = match (argument, resolved) {
+            (RunArgument::Instance(name), ResolvedType::Entity(_)) => {
+                (RunArgumentBinding::Instance(name.text.clone()), name.span)
+            }
+            (RunArgument::Instance(name), ResolvedType::Enum(enumeration)) => (
+                RunArgumentBinding::Value(Box::new(enum_member_expression(
+                    name,
+                    enumeration,
+                    name.span,
+                ))),
+                name.span,
+            ),
+            (RunArgument::Instance(name), _) => {
+                return Err(projection_error(format!(
+                    "run argument '{}' does not bind an entity parameter",
+                    name.text
+                )));
+            }
+            (RunArgument::Value(value), _) => (
+                RunArgumentBinding::Value(Box::new(self.expression(
+                    value,
+                    Some(resolved),
+                    scope,
+                )?)),
+                value.span,
+            ),
+        };
+        Ok(RunArgumentNode {
+            binding,
+            parameter_semantic_key: format!("parameter:{}.{}", target.name, parameter.name.text),
+            argument_type: self.type_ref(resolved),
+            location: source_location(span),
+        })
+    }
+
     fn assignment(
-        &mut self,
+        &self,
         assignment: &Assignment,
-        scope: ExpressionScope<'a, '_>,
+        scope: &Scope<'_>,
     ) -> Result<AssignmentNode, ProtocolBuildError> {
-        let target = self.path_expression(&assignment.target, assignment.target.span, scope)?;
+        let (target, resolved) =
+            self.path_expression(&assignment.target, assignment.target.span, scope)?;
         let target_type = target.resolved_type.clone();
-        let expected = self.resolved_of_type_ref(&target_type);
         let operator = match assignment.operator {
             AssignmentOperator::Set => "set",
             AssignmentOperator::Add => "add",
             AssignmentOperator::Subtract => "subtract",
         };
-        let value = self.expression(&assignment.value, expected, scope)?;
+        let value = self.expression(&assignment.value, Some(resolved), scope)?;
         Ok(AssignmentNode {
             target,
             operator,
@@ -961,275 +1317,285 @@ impl<'a> Projector<'a> {
         })
     }
 
-    /// Reverse lookup used only to thread an expected type into contextual
-    /// literal typing; the authoritative resolution already happened.
-    fn resolved_of_type_ref(&self, type_ref: &TypeRef) -> Option<ResolvedType<'a>> {
-        match type_ref {
-            TypeRef::Builtin { name } => {
-                let canonical = if *name == "Id" { "ID" } else { name };
-                semantic::resolve_type(
-                    &Name {
-                        text: canonical.to_owned(),
-                        span: Span::default(),
-                    },
-                    &self.index,
-                )
-            }
-            TypeRef::Enum { semantic_key } | TypeRef::Entity { semantic_key } => {
-                let name = semantic_key.split(':').nth(1)?;
-                semantic::resolve_type(
-                    &Name {
-                        text: name.to_owned(),
-                        span: Span::default(),
-                    },
-                    &self.index,
-                )
-            }
-        }
+    /// The checker's type of an operand; None for a bare enum member and for
+    /// comparisons and other predicates.
+    fn operand_type(&self, expression: &Expr, scope: &Scope<'_>) -> Option<ResolvedType<'a>> {
+        semantic::operand_type(expression, &scope.fields, &scope.parameters, self.index)
     }
 
+    /// The type of an arithmetic, call or aggregate node.
+    fn computed_type(
+        &self,
+        expression: &Expr,
+        scope: &Scope<'_>,
+    ) -> Result<TypeRef, ProtocolBuildError> {
+        self.operand_type(expression, scope)
+            .map(|resolved| self.type_ref(resolved))
+            .ok_or_else(|| projection_error("a checked expression has no resolved type"))
+    }
+
+    /// `expected` types a literal or bare enum member from its context: the
+    /// assignment target, the parameter, or the other side of a comparison.
     fn expression(
-        &mut self,
+        &self,
         expression: &Expr,
         expected: Option<ResolvedType<'a>>,
-        scope: ExpressionScope<'a, '_>,
+        scope: &Scope<'_>,
     ) -> Result<ExpressionNode, ProtocolBuildError> {
-        match &expression.kind {
-            ExprKind::Integer(value) => {
-                let decimal = matches!(
-                    expected,
-                    Some(ResolvedType::Builtin(semantic::BuiltinType::Decimal))
-                );
-                Ok(ExpressionNode::Integer {
-                    value: value.to_string(),
-                    resolved_type: TypeRef::Builtin {
-                        name: if decimal { "Decimal" } else { "Integer" },
-                    },
-                    location: source_location(expression.span),
-                })
-            }
-            ExprKind::Boolean(value) => Ok(ExpressionNode::Boolean {
+        let location = source_location(expression.span);
+        let boolean = TypeRef::Builtin { name: "Boolean" };
+        Ok(match &expression.kind {
+            ExprKind::Integer(value) => ExpressionNode::Integer {
+                value: value.to_string(),
+                resolved_type: match expected {
+                    Some(
+                        resolved @ (ResolvedType::Money(_)
+                        | ResolvedType::Builtin(semantic::BuiltinType::Decimal)),
+                    ) => self.type_ref(resolved),
+                    _ => TypeRef::Builtin { name: "Integer" },
+                },
+                location,
+            },
+            ExprKind::Decimal(literal) => ExpressionNode::Decimal {
+                value: literal.to_string(),
+                resolved_type: TypeRef::Builtin { name: "Decimal" },
+                location,
+            },
+            ExprKind::String(value) => ExpressionNode::String {
+                value: value.clone(),
+                resolved_type: match expected {
+                    Some(resolved @ ResolvedType::Builtin(semantic::BuiltinType::Id)) => {
+                        self.type_ref(resolved)
+                    }
+                    _ => TypeRef::Builtin { name: "String" },
+                },
+                location,
+            },
+            ExprKind::Boolean(value) => ExpressionNode::Boolean {
                 value: *value,
-                resolved_type: TypeRef::Builtin { name: "Boolean" },
-                location: source_location(expression.span),
-            }),
+                resolved_type: boolean,
+                location,
+            },
             ExprKind::Path(path) => {
                 if let Some(ResolvedType::Enum(enumeration)) = expected
-                    && self.is_unbound_member(path, enumeration, scope)
+                    && is_unbound_member(path, enumeration, scope)
                 {
-                    return Ok(self.enum_member_expression(path, enumeration, expression.span));
+                    enum_member_expression(&path.segments[0], enumeration, expression.span)
+                } else {
+                    ExpressionNode::Path(self.path_expression(path, expression.span, scope)?.0)
                 }
-                Ok(ExpressionNode::Path(self.path_expression(
-                    path,
-                    expression.span,
-                    scope,
-                )?))
+            }
+            ExprKind::List(items) => {
+                let Some(resolved @ ResolvedType::List(_)) = expected else {
+                    return Err(projection_error("an instance list needs a List target"));
+                };
+                ExpressionNode::InstanceList {
+                    items: items
+                        .iter()
+                        .map(|item| InstanceRefNode {
+                            name: item.text.clone(),
+                            location: source_location(item.span),
+                        })
+                        .collect(),
+                    resolved_type: self.type_ref(resolved),
+                    location,
+                }
+            }
+            ExprKind::Negate(operand) => {
+                let operand = self.expression(operand, expected, scope)?;
+                ExpressionNode::Negate {
+                    resolved_type: operand.resolved_type().clone(),
+                    operand: Box::new(operand),
+                    location,
+                }
+            }
+            ExprKind::Arithmetic {
+                left,
+                operator,
+                right,
+            } => ExpressionNode::Arithmetic {
+                operator: match operator {
+                    ArithmeticOperator::Add => "add",
+                    ArithmeticOperator::Subtract => "subtract",
+                    ArithmeticOperator::Multiply => "multiply",
+                },
+                left: Box::new(self.expression(left, None, scope)?),
+                right: Box::new(self.expression(right, None, scope)?),
+                resolved_type: self.computed_type(expression, scope)?,
+                location,
+            },
+            ExprKind::Call {
+                function,
+                arguments,
+            } => ExpressionNode::Call {
+                function: function.text.clone(),
+                arguments: arguments
+                    .iter()
+                    .map(|argument| self.expression(argument, None, scope))
+                    .collect::<Result<_, _>>()?,
+                resolved_type: self.computed_type(expression, scope)?,
+                location,
+            },
+            ExprKind::Aggregate {
+                function,
+                binder,
+                source,
+                filters,
+                value,
+            } => {
+                let (source, resolved) = self.path_expression(source, source.span, scope)?;
+                let ResolvedType::List(element) = resolved else {
+                    return Err(projection_error("an aggregate needs a List source"));
+                };
+                let row = typed_name(&binder.text, element);
+                let mut inner = scope.clone();
+                inner.parameters.insert(&binder.text, &row);
+                inner.rows.push(&binder.text);
+                ExpressionNode::Aggregate {
+                    function: function.as_str(),
+                    row: binder.text.clone(),
+                    row_type: self.type_ref(ResolvedType::Entity(element)),
+                    source: Box::new(source),
+                    filters: filters
+                        .iter()
+                        .map(|filter| self.expression(filter, None, &inner))
+                        .collect::<Result<_, _>>()?,
+                    value: match value {
+                        Some(value) => Some(Box::new(self.expression(value, None, &inner)?)),
+                        None => None,
+                    },
+                    resolved_type: self.computed_type(expression, scope)?,
+                    location,
+                }
             }
             ExprKind::Binary {
                 left,
                 operator,
                 right,
-            } => {
-                let left_shape = self.operand_shape(left, scope);
-                let right_shape = self.operand_shape(right, scope);
-                let left_expected = self.comparison_expected(&right_shape);
-                let right_expected = self.comparison_expected(&left_shape);
-                let left = self.expression(left, left_expected, scope)?;
-                let right = self.expression(right, right_expected, scope)?;
-                Ok(ExpressionNode::Binary {
-                    operator: match operator {
-                        BinaryOperator::Equal => "equal",
-                        BinaryOperator::NotEqual => "not_equal",
-                        BinaryOperator::Greater => "greater",
-                        BinaryOperator::GreaterEqual => "greater_equal",
-                        BinaryOperator::Less => "less",
-                        BinaryOperator::LessEqual => "less_equal",
-                    },
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    resolved_type: TypeRef::Builtin { name: "Boolean" },
-                    location: source_location(expression.span),
-                })
-            }
-            ExprKind::Not(operand) => Ok(ExpressionNode::Not {
+            } => ExpressionNode::Binary {
+                operator: match operator {
+                    BinaryOperator::Equal => "equal",
+                    BinaryOperator::NotEqual => "not_equal",
+                    BinaryOperator::Greater => "greater",
+                    BinaryOperator::GreaterEqual => "greater_equal",
+                    BinaryOperator::Less => "less",
+                    BinaryOperator::LessEqual => "less_equal",
+                },
+                left: Box::new(self.expression(left, self.operand_type(right, scope), scope)?),
+                right: Box::new(self.expression(right, self.operand_type(left, scope), scope)?),
+                resolved_type: boolean,
+                location,
+            },
+            ExprKind::Not(operand) => ExpressionNode::Not {
                 operand: Box::new(self.expression(operand, None, scope)?),
-                resolved_type: TypeRef::Builtin { name: "Boolean" },
-                location: source_location(expression.span),
-            }),
-            ExprKind::Or { left, right } => Ok(ExpressionNode::Or {
+                resolved_type: boolean,
+                location,
+            },
+            ExprKind::Or { left, right } => ExpressionNode::Or {
                 left: Box::new(self.expression(left, None, scope)?),
                 right: Box::new(self.expression(right, None, scope)?),
-                resolved_type: TypeRef::Builtin { name: "Boolean" },
-                location: source_location(expression.span),
-            }),
-            ExprKind::Decimal(_)
-            | ExprKind::Negate(_)
-            | ExprKind::Arithmetic { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::Aggregate { .. }
-            | ExprKind::List(_) => Err(projection_error(
-                "decimal literals and arithmetic are not projected by checked-semantics protocol v1",
-            )),
-            ExprKind::String(_) => Err(projection_error(
-                "string literals are not projected by checked-semantics protocol v1",
-            )),
-        }
-    }
-
-    fn comparison_expected(&self, other: &OperandShape<'a>) -> Option<ResolvedType<'a>> {
-        match other {
-            OperandShape::Typed(resolved) => Some(*resolved),
-            OperandShape::Literal | OperandShape::Unbound => None,
-        }
-    }
-
-    fn operand_shape(&self, expression: &Expr, scope: ExpressionScope<'a, '_>) -> OperandShape<'a> {
-        match &expression.kind {
-            ExprKind::Integer(_) | ExprKind::Boolean(_) => OperandShape::Literal,
-            ExprKind::Path(path) => match self.path_types(path, scope) {
-                Some((_, types)) => match types.last() {
-                    Some(resolved) => OperandShape::Typed(*resolved),
-                    None => OperandShape::Unbound,
-                },
-                None => OperandShape::Unbound,
+                resolved_type: boolean,
+                location,
             },
-            ExprKind::Binary { .. } | ExprKind::Not(_) | ExprKind::Or { .. } => {
-                OperandShape::Typed(ResolvedType::Builtin(semantic::BuiltinType::Boolean))
-            }
-            ExprKind::Decimal(_)
-            | ExprKind::String(_)
-            | ExprKind::Negate(_)
-            | ExprKind::Arithmetic { .. }
-            | ExprKind::Call { .. }
-            | ExprKind::Aggregate { .. }
-            | ExprKind::List(_) => OperandShape::Unbound,
-        }
+        })
     }
 
-    fn is_unbound_member(
+    /// The projected path and the checker's type of its last segment.
+    fn path_expression(
         &self,
         path: &Path,
-        enumeration: &Enum,
-        scope: ExpressionScope<'a, '_>,
-    ) -> bool {
-        path.segments.len() == 1
-            && self.path_types(path, scope).is_none()
-            && enumeration
-                .members
-                .iter()
-                .any(|member| member.text == path.segments[0].text)
-    }
-
-    fn enum_member_expression(
-        &self,
-        path: &Path,
-        enumeration: &Enum,
         span: Span,
-    ) -> ExpressionNode {
-        let member = &path.segments[0].text;
-        ExpressionNode::EnumMember {
-            enum_semantic_key: format!("enum:{}", enumeration.name.text),
-            member_semantic_key: format!("enum_member:{}.{member}", enumeration.name.text),
-            member: member.clone(),
-            resolved_type: TypeRef::Enum {
-                semantic_key: format!("enum:{}", enumeration.name.text),
-            },
-            location: source_location(span),
-        }
-    }
-
-    /// Root binding plus one resolved type per source segment, or None when
-    /// the first segment does not bind in this scope.
-    fn path_types(
-        &self,
-        path: &Path,
-        scope: ExpressionScope<'a, '_>,
-    ) -> Option<(PathRootNode, Vec<ResolvedType<'a>>)> {
+        scope: &Scope<'_>,
+    ) -> Result<(PathExpressionNode, ResolvedType<'a>), ProtocolBuildError> {
+        let unresolved = || projection_error(format!("unresolved path '{}'", path.display()));
         let root_name = path.segments[0].text.as_str();
-        let (root, mut current) = match scope {
-            ExpressionScope::Action {
-                action_name,
-                parameters,
-            } => {
-                let parameter = parameters
-                    .iter()
-                    .find(|parameter| parameter.name.text == root_name)?;
-                (
-                    PathRootNode::ActionParameter {
-                        semantic_key: format!("parameter:{action_name}.{root_name}"),
-                    },
-                    semantic::resolve_type(&parameter.type_name, &self.index)?,
-                )
+        let type_name = match (scope.parameters.get(root_name), scope.fields.get(root_name)) {
+            (Some(parameter), _) => &parameter.type_name,
+            (None, Some(field)) => &field.type_name,
+            (None, None) => return Err(unresolved()),
+        };
+        let mut current = self.named_type(type_name)?;
+        let root = if scope.rows.contains(&root_name) {
+            PathRootNode::Row {
+                name: root_name.to_owned(),
+                row_type: self.type_ref(current),
             }
-            ExpressionScope::Entity {
-                semantic_key,
-                entity,
-            } => {
+        } else {
+            match scope.owner {
+                ScopeOwner::Parameters(owner) => PathRootNode::ActionParameter {
+                    semantic_key: format!("parameter:{owner}.{root_name}"),
+                },
+                ScopeOwner::Entity(semantic_key) => PathRootNode::EntitySelf {
+                    semantic_key: semantic_key.to_owned(),
+                },
+                ScopeOwner::Scenario => PathRootNode::ScenarioInstance {
+                    name: root_name.to_owned(),
+                    instance_type: self.type_ref(current),
+                },
+            }
+        };
+        let mut segments = Vec::new();
+        for (position, segment) in path.segments.iter().enumerate() {
+            if position > 0 {
+                let ResolvedType::Entity(entity) = current else {
+                    return Err(unresolved());
+                };
                 let field = entity
                     .fields
                     .iter()
-                    .find(|field| field.name.text == root_name)?;
-                (
-                    PathRootNode::EntitySelf {
-                        semantic_key: semantic_key.to_owned(),
-                    },
-                    semantic::resolve_type(&field.type_name, &self.index)?,
-                )
+                    .find(|field| field.name.text == segment.text)
+                    .ok_or_else(unresolved)?;
+                current = self.named_type(&field.type_name)?;
             }
-            ExpressionScope::Scenario { instances } => {
-                let entity = instances.get(root_name)?;
-                (
-                    PathRootNode::ScenarioInstance {
-                        name: root_name.to_owned(),
-                        instance_type: TypeRef::Entity {
-                            semantic_key: format!("entity:{}", entity.name.text),
-                        },
-                    },
-                    ResolvedType::Entity(entity),
-                )
-            }
-        };
-        let mut types = vec![current];
-        for segment in &path.segments[1..] {
-            let ResolvedType::Entity(entity) = current else {
-                return None;
-            };
-            let field = entity
-                .fields
-                .iter()
-                .find(|field| field.name.text == segment.text)?;
-            current = semantic::resolve_type(&field.type_name, &self.index)?;
-            types.push(current);
-        }
-        Some((root, types))
-    }
-
-    fn path_expression(
-        &mut self,
-        path: &Path,
-        span: Span,
-        scope: ExpressionScope<'a, '_>,
-    ) -> Result<PathExpressionNode, ProtocolBuildError> {
-        let (root, types) = self
-            .path_types(path, scope)
-            .ok_or_else(|| projection_error(format!("unresolved path '{}'", path.display())))?;
-        let segments = path
-            .segments
-            .iter()
-            .zip(&types)
-            .map(|(segment, resolved)| PathSegmentNode {
+            segments.push(PathSegmentNode {
                 name: segment.text.clone(),
-                resolved_type: self.type_ref(*resolved),
+                resolved_type: self.type_ref(current),
                 location: source_location(segment.span),
-            })
-            .collect::<Vec<_>>();
-        let resolved_type = self.type_ref(*types.last().expect("non-empty path types"));
-        Ok(PathExpressionNode {
-            root,
-            segments,
-            resolved_type,
-            location: source_location(span),
-        })
+            });
+        }
+        Ok((
+            PathExpressionNode {
+                root,
+                segments,
+                resolved_type: self.type_ref(current),
+                location: source_location(span),
+            },
+            current,
+        ))
+    }
+}
+
+/// A name bound to an entity, in the form the checker resolves.
+fn typed_name(name: &str, entity: &Entity) -> Parameter {
+    let name_of = |text: &str| Name {
+        text: text.to_owned(),
+        span: Span::default(),
+    };
+    Parameter {
+        name: name_of(name),
+        type_name: name_of(&entity.name.text),
+        span: Span::default(),
+    }
+}
+
+fn is_unbound_member(path: &Path, enumeration: &Enum, scope: &Scope<'_>) -> bool {
+    let name = path.segments[0].text.as_str();
+    path.segments.len() == 1
+        && !scope.parameters.contains_key(name)
+        && !scope.fields.contains_key(name)
+        && enumeration.members.iter().any(|member| member.text == name)
+}
+
+fn enum_member_expression(member: &Name, enumeration: &Enum, span: Span) -> ExpressionNode {
+    let enum_semantic_key = format!("enum:{}", enumeration.name.text);
+    ExpressionNode::EnumMember {
+        member_semantic_key: format!("enum_member:{}.{}", enumeration.name.text, member.text),
+        member: member.text.clone(),
+        resolved_type: TypeRef::Enum {
+            semantic_key: enum_semantic_key.clone(),
+        },
+        enum_semantic_key,
+        location: source_location(span),
     }
 }
 
@@ -1505,7 +1871,9 @@ impl CheckedSemanticsDocument {
             .map(|declaration| match declaration {
                 DeclarationNode::Enum(node) => ("enum", node.name.clone()),
                 DeclarationNode::Entity(node) => ("entity", node.name.clone()),
+                DeclarationNode::Lifecycle(node) => ("lifecycle", node.name.clone()),
                 DeclarationNode::Action(node) => ("action", node.name.clone()),
+                DeclarationNode::Dispatch(node) => ("dispatch", node.name.clone()),
                 DeclarationNode::Scenario(node) => ("scenario", node.name.clone()),
             })
             .collect();
@@ -1527,11 +1895,16 @@ fn collect_source_declarations(
             Declaration::Container(container) => {
                 collect_source_declarations(&container.declarations, output)
             }
+            Declaration::Module(module) => {
+                collect_source_declarations(&module.declarations, output)
+            }
             Declaration::Enum(item) => output.push(("enum", item.name.text.clone())),
             Declaration::Entity(item) => output.push(("entity", item.name.text.clone())),
             Declaration::Action(item) => output.push(("action", item.name.text.clone())),
             Declaration::Scenario(item) => output.push(("scenario", item.name.text.clone())),
-            Declaration::Dispatch(_) | Declaration::System(_) => {}
+            Declaration::Lifecycle(item) => output.push(("lifecycle", item.name.text.clone())),
+            Declaration::Dispatch(item) => output.push(("dispatch", item.name.text.clone())),
+            Declaration::System(_) => {}
         }
     }
 }
@@ -1543,7 +1916,10 @@ struct ModelKeys {
     enums: std::collections::HashSet<String>,
     entities: std::collections::HashSet<String>,
     actions: std::collections::HashSet<String>,
+    /// Parameter keys in order, by the action or dispatch that declares them.
+    signatures: HashMap<String, Vec<String>>,
     parameters: std::collections::HashSet<String>,
+    fields: std::collections::HashSet<String>,
     members: std::collections::HashSet<String>,
 }
 
@@ -1563,6 +1939,26 @@ impl ModelKeys {
                 "semantic key '{semantic_key}' is empty or duplicated"
             )));
         }
+        Ok(())
+    }
+
+    fn signature(
+        &mut self,
+        owner: &str,
+        parameters: &[ParameterNode],
+    ) -> Result<(), ProtocolInvariantError> {
+        for parameter in parameters {
+            self.node(&parameter.node_id)?;
+            self.key(&parameter.semantic_key)?;
+            self.parameters.insert(parameter.semantic_key.clone());
+        }
+        self.signatures.insert(
+            owner.to_owned(),
+            parameters
+                .iter()
+                .map(|parameter| parameter.semantic_key.clone())
+                .collect(),
+        );
         Ok(())
     }
 }
@@ -1592,17 +1988,23 @@ fn collect_model_keys(
                 for field in &node.fields {
                     keys.node(&field.node_id)?;
                     keys.key(&field.semantic_key)?;
+                    keys.fields.insert(field.semantic_key.clone());
                 }
             }
             DeclarationNode::Action(node) => {
                 keys.node(&node.node_id)?;
                 keys.key(&node.semantic_key)?;
                 keys.actions.insert(node.semantic_key.clone());
-                for parameter in &node.parameters {
-                    keys.node(&parameter.node_id)?;
-                    keys.key(&parameter.semantic_key)?;
-                    keys.parameters.insert(parameter.semantic_key.clone());
-                }
+                keys.signature(&node.semantic_key, &node.parameters)?;
+            }
+            DeclarationNode::Lifecycle(node) => {
+                keys.node(&node.node_id)?;
+                keys.key(&node.semantic_key)?;
+            }
+            DeclarationNode::Dispatch(node) => {
+                keys.node(&node.node_id)?;
+                keys.key(&node.semantic_key)?;
+                keys.signature(&node.semantic_key, &node.parameters)?;
             }
             DeclarationNode::Scenario(node) => {
                 keys.node(&node.node_id)?;
@@ -1620,7 +2022,7 @@ fn reference_error(message: String) -> ProtocolInvariantError {
 fn check_type_ref(type_ref: &TypeRef, keys: &ModelKeys) -> Result<(), ProtocolInvariantError> {
     match type_ref {
         TypeRef::Builtin { name } => {
-            if !["Boolean", "Integer", "Decimal", "String", "Id"].contains(name) {
+            if !["Boolean", "Integer", "Decimal", "String", "Id", "Date"].contains(name) {
                 return Err(reference_error(format!("unknown builtin type '{name}'")));
             }
         }
@@ -1631,7 +2033,15 @@ fn check_type_ref(type_ref: &TypeRef, keys: &ModelKeys) -> Result<(), ProtocolIn
                 )));
             }
         }
-        TypeRef::Entity { semantic_key } => {
+        TypeRef::Money { currency } => {
+            if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                return Err(reference_error(format!("invalid currency '{currency}'")));
+            }
+        }
+        TypeRef::Entity { semantic_key }
+        | TypeRef::List {
+            element_semantic_key: semantic_key,
+        } => {
             if !keys.entities.contains(semantic_key) {
                 return Err(reference_error(format!(
                     "dangling entity reference '{semantic_key}'"
@@ -1654,6 +2064,7 @@ fn require_boolean(type_ref: &TypeRef, context: &str) -> Result<(), ProtocolInva
 fn check_expression(
     expression: &ExpressionNode,
     keys: &ModelKeys,
+    rows: &[(&str, &TypeRef)],
 ) -> Result<(), ProtocolInvariantError> {
     match expression {
         ExpressionNode::Integer {
@@ -1670,10 +2081,10 @@ fn check_expression(
                 resolved_type,
                 TypeRef::Builtin {
                     name: "Integer" | "Decimal"
-                }
+                } | TypeRef::Money { .. }
             ) {
                 return Err(ProtocolInvariantError::Model(
-                    "integer literals must resolve to Integer or Decimal".to_owned(),
+                    "integer literals must resolve to Integer, Decimal or Money".to_owned(),
                 ));
             }
         }
@@ -1698,15 +2109,150 @@ fn check_expression(
             }
             check_type_ref(resolved_type, keys)?;
         }
-        ExpressionNode::Path(path) => check_path(path, keys)?,
+        ExpressionNode::Path(path) => check_path(path, keys, rows)?,
+        ExpressionNode::Decimal {
+            value,
+            resolved_type,
+            ..
+        } => {
+            let digits = value.strip_prefix('-').unwrap_or(value);
+            if !digits.starts_with(|first: char| first.is_ascii_digit())
+                || digits.chars().any(|c| !c.is_ascii_digit() && c != '.')
+                || digits.matches('.').count() > 1
+            {
+                return Err(ProtocolInvariantError::Model(format!(
+                    "'{value}' is not a decimal literal"
+                )));
+            }
+            if !matches!(resolved_type, TypeRef::Builtin { name: "Decimal" }) {
+                return Err(ProtocolInvariantError::Model(
+                    "decimal literals must resolve to Decimal".to_owned(),
+                ));
+            }
+        }
+        ExpressionNode::String { resolved_type, .. } => {
+            if !matches!(
+                resolved_type,
+                TypeRef::Builtin {
+                    name: "String" | "Id"
+                }
+            ) {
+                return Err(ProtocolInvariantError::Model(
+                    "string literals must resolve to String or Id".to_owned(),
+                ));
+            }
+        }
+        ExpressionNode::InstanceList { resolved_type, .. } => {
+            if !matches!(resolved_type, TypeRef::List { .. }) {
+                return Err(ProtocolInvariantError::Model(
+                    "an instance list must resolve to a list".to_owned(),
+                ));
+            }
+            check_type_ref(resolved_type, keys)?;
+        }
+        ExpressionNode::Negate {
+            operand,
+            resolved_type,
+            ..
+        } => {
+            check_expression(operand, keys, rows)?;
+            require_numeric(resolved_type, "a numeric negation")?;
+        }
+        ExpressionNode::Arithmetic {
+            operator,
+            left,
+            right,
+            resolved_type,
+            ..
+        } => {
+            if !["add", "subtract", "multiply"].contains(operator) {
+                return Err(ProtocolInvariantError::Model(format!(
+                    "unknown arithmetic operator '{operator}'"
+                )));
+            }
+            check_expression(left, keys, rows)?;
+            check_expression(right, keys, rows)?;
+            require_numeric(resolved_type, "arithmetic")?;
+        }
+        ExpressionNode::Call {
+            function,
+            arguments,
+            resolved_type,
+            ..
+        } => {
+            if BuiltinFunction::from_name(function)
+                .is_none_or(|builtin| builtin.arity() != arguments.len())
+            {
+                return Err(ProtocolInvariantError::Model(format!(
+                    "'{function}' with {} argument(s) is not a built-in call",
+                    arguments.len()
+                )));
+            }
+            for argument in arguments {
+                check_expression(argument, keys, rows)?;
+            }
+            check_type_ref(resolved_type, keys)?;
+        }
+        ExpressionNode::Aggregate {
+            function,
+            row,
+            row_type,
+            source,
+            filters,
+            value,
+            resolved_type,
+            ..
+        } => {
+            check_path(source, keys, rows)?;
+            let element = match (&source.resolved_type, row_type) {
+                (
+                    TypeRef::List {
+                        element_semantic_key,
+                    },
+                    TypeRef::Entity { semantic_key },
+                ) => element_semantic_key == semantic_key,
+                _ => false,
+            };
+            if !element {
+                return Err(ProtocolInvariantError::Model(format!(
+                    "row '{row}' must have the element type of its list"
+                )));
+            }
+            let mut inner = rows.to_vec();
+            inner.push((row, row_type));
+            for filter in filters {
+                check_expression(filter, keys, &inner)?;
+                require_boolean(filter.resolved_type(), "a row filter")?;
+            }
+            if let Some(value) = value {
+                check_expression(value, keys, &inner)?;
+            }
+            match (*function, value) {
+                ("sum", Some(value)) if value.resolved_type() == resolved_type => {
+                    require_numeric(resolved_type, "a sum")?;
+                }
+                ("count", None)
+                    if matches!(resolved_type, TypeRef::Builtin { name: "Integer" }) => {}
+                ("forall", Some(predicate)) => {
+                    require_boolean(predicate.resolved_type(), "a forall predicate")?;
+                    require_boolean(resolved_type, "a quantifier")?;
+                }
+                ("exists", None) => require_boolean(resolved_type, "a quantifier")?,
+                _ => {
+                    return Err(ProtocolInvariantError::Model(format!(
+                        "malformed aggregate '{function}'"
+                    )));
+                }
+            }
+        }
         ExpressionNode::Binary {
             left,
             right,
             resolved_type,
             ..
         } => {
-            check_expression(left, keys)?;
-            check_expression(right, keys)?;
+            check_expression(left, keys, rows)?;
+            check_expression(right, keys, rows)?;
             require_boolean(resolved_type, "a comparison")?;
         }
         ExpressionNode::Not {
@@ -1714,7 +2260,7 @@ fn check_expression(
             resolved_type,
             ..
         } => {
-            check_expression(operand, keys)?;
+            check_expression(operand, keys, rows)?;
             require_boolean(resolved_type, "a negation")?;
         }
         ExpressionNode::Or {
@@ -1723,15 +2269,34 @@ fn check_expression(
             resolved_type,
             ..
         } => {
-            check_expression(left, keys)?;
-            check_expression(right, keys)?;
+            check_expression(left, keys, rows)?;
+            check_expression(right, keys, rows)?;
             require_boolean(resolved_type, "a disjunction")?;
         }
     }
     Ok(())
 }
 
-fn check_path(path: &PathExpressionNode, keys: &ModelKeys) -> Result<(), ProtocolInvariantError> {
+fn require_numeric(type_ref: &TypeRef, context: &str) -> Result<(), ProtocolInvariantError> {
+    if !matches!(
+        type_ref,
+        TypeRef::Money { .. }
+            | TypeRef::Builtin {
+                name: "Integer" | "Decimal"
+            }
+    ) {
+        return Err(ProtocolInvariantError::Model(format!(
+            "{context} must resolve to a numeric type"
+        )));
+    }
+    Ok(())
+}
+
+fn check_path(
+    path: &PathExpressionNode,
+    keys: &ModelKeys,
+    rows: &[(&str, &TypeRef)],
+) -> Result<(), ProtocolInvariantError> {
     match &path.root {
         PathRootNode::ActionParameter { semantic_key } => {
             if !keys.parameters.contains(semantic_key) {
@@ -1750,6 +2315,13 @@ fn check_path(path: &PathExpressionNode, keys: &ModelKeys) -> Result<(), Protoco
         PathRootNode::ScenarioInstance { instance_type, .. } => {
             check_type_ref(instance_type, keys)?;
         }
+        PathRootNode::Row { name, row_type } => {
+            if !rows.contains(&(name.as_str(), row_type)) {
+                return Err(reference_error(format!(
+                    "row '{name}' is not bound by an enclosing aggregate"
+                )));
+            }
+        }
     }
     if path.segments.is_empty() {
         return Err(ProtocolInvariantError::Model(
@@ -1766,7 +2338,7 @@ fn check_assignment_node(
     assignment: &AssignmentNode,
     keys: &ModelKeys,
 ) -> Result<(), ProtocolInvariantError> {
-    check_path(&assignment.target, keys)?;
+    check_path(&assignment.target, keys, &[])?;
     check_type_ref(&assignment.target_type, keys)?;
     if !["set", "add", "subtract"].contains(&assignment.operator) {
         return Err(ProtocolInvariantError::Model(format!(
@@ -1774,7 +2346,24 @@ fn check_assignment_node(
             assignment.operator
         )));
     }
-    check_expression(&assignment.value, keys)
+    check_expression(&assignment.value, keys, &[])
+}
+
+fn check_parameters(
+    parameters: &[ParameterNode],
+    owner: &str,
+    keys: &ModelKeys,
+) -> Result<(), ProtocolInvariantError> {
+    for parameter in parameters {
+        if parameter.owner_semantic_key != owner {
+            return Err(reference_error(format!(
+                "parameter '{}' names the wrong owner '{}'",
+                parameter.semantic_key, parameter.owner_semantic_key
+            )));
+        }
+        check_type_ref(&parameter.parameter_type, keys)?;
+    }
+    Ok(())
 }
 
 fn check_model_references(
@@ -1798,18 +2387,20 @@ fn check_model_references(
                     check_type_ref(&field.field_type, keys)?;
                 }
                 for invariant in &node.invariants {
-                    check_expression(invariant, keys)?;
+                    check_expression(invariant, keys, &[])?;
                 }
             }
             DeclarationNode::Action(node) => {
-                for parameter in &node.parameters {
-                    if !keys.actions.contains(&parameter.action_semantic_key) {
-                        return Err(reference_error(format!(
-                            "dangling action reference '{}'",
-                            parameter.action_semantic_key
-                        )));
+                check_parameters(&node.parameters, &node.semantic_key, keys)?;
+                if let Some(idempotency) = &node.idempotency {
+                    if idempotency.keys.is_empty() {
+                        return Err(ProtocolInvariantError::Model(
+                            "an idempotency declaration requires at least one key".to_owned(),
+                        ));
                     }
-                    check_type_ref(&parameter.parameter_type, keys)?;
+                    for key in &idempotency.keys {
+                        check_path(key, keys, &[])?;
+                    }
                 }
                 for clause in &node.clauses {
                     let expected_phase = match clause.clause_kind {
@@ -1842,7 +2433,7 @@ fn check_model_references(
                                         "effects clauses carry assignments only".to_owned(),
                                     ));
                                 }
-                                check_expression(expression, keys)?;
+                                check_expression(expression, keys, &[])?;
                             }
                             ClauseExpressionNode::Assignment(assignment) => {
                                 if clause.clause_kind != "effects" {
@@ -1856,34 +2447,110 @@ fn check_model_references(
                     }
                 }
             }
+            DeclarationNode::Lifecycle(node) => {
+                let known = keys.entities.contains(&node.entity_semantic_key)
+                    && keys.fields.contains(&node.field_semantic_key)
+                    && keys.enums.contains(&node.enum_semantic_key);
+                if !known {
+                    return Err(reference_error(format!(
+                        "lifecycle '{}' governs an unknown entity, field or enum",
+                        node.semantic_key
+                    )));
+                }
+                let states = node
+                    .transitions
+                    .iter()
+                    .flat_map(|(from, to)| [from, to])
+                    .chain(&node.initial_states)
+                    .chain(&node.final_states);
+                for state in states {
+                    if !keys.members.contains(&state.member_semantic_key) {
+                        return Err(reference_error(format!(
+                            "dangling enum member reference '{}'",
+                            state.member_semantic_key
+                        )));
+                    }
+                }
+            }
+            DeclarationNode::Dispatch(node) => {
+                check_parameters(&node.parameters, &node.semantic_key, keys)?;
+                if node.handlers.is_empty() {
+                    return Err(ProtocolInvariantError::Model(format!(
+                        "dispatch '{}' requires at least one handler",
+                        node.semantic_key
+                    )));
+                }
+                for handler in &node.handlers {
+                    if !keys.actions.contains(&handler.action_semantic_key) {
+                        return Err(reference_error(format!(
+                            "dangling action reference '{}'",
+                            handler.action_semantic_key
+                        )));
+                    }
+                }
+            }
             DeclarationNode::Scenario(node) => {
+                let mut runs = 0;
                 for item in &node.items {
                     match item {
                         ScenarioItemNode::Given { assignment, .. } => {
+                            if runs > 0 {
+                                return Err(ProtocolInvariantError::Model(
+                                    "given items precede every run".to_owned(),
+                                ));
+                            }
                             check_assignment_node(assignment, keys)?;
                         }
                         ScenarioItemNode::Run {
-                            action_semantic_key,
-                            arguments,
-                            ..
+                            target, arguments, ..
                         } => {
-                            if !keys.actions.contains(action_semantic_key) {
+                            runs += 1;
+                            let key = target.semantic_key();
+                            let is_action = matches!(target, RunTargetNode::Action { .. });
+                            let signature = keys
+                                .signatures
+                                .get(key)
+                                .filter(|_| is_action == keys.actions.contains(key))
+                                .ok_or_else(|| {
+                                    reference_error(format!("dangling run target '{key}'"))
+                                })?;
+                            if !arguments
+                                .iter()
+                                .map(|argument| &argument.parameter_semantic_key)
+                                .eq(signature)
+                            {
                                 return Err(reference_error(format!(
-                                    "dangling action reference '{action_semantic_key}'"
+                                    "run arguments do not match the parameters of '{key}'"
                                 )));
                             }
                             for argument in arguments {
-                                if !keys.parameters.contains(&argument.parameter_semantic_key) {
-                                    return Err(reference_error(format!(
-                                        "dangling parameter reference '{}'",
-                                        argument.parameter_semantic_key
-                                    )));
-                                }
                                 check_type_ref(&argument.argument_type, keys)?;
+                                let entity =
+                                    matches!(argument.argument_type, TypeRef::Entity { .. });
+                                match &argument.binding {
+                                    RunArgumentBinding::Instance(_) if entity => {}
+                                    RunArgumentBinding::Value(value)
+                                        if !entity
+                                            && value.resolved_type() == &argument.argument_type =>
+                                    {
+                                        check_expression(value, keys, &[])?;
+                                    }
+                                    _ => {
+                                        return Err(ProtocolInvariantError::Model(format!(
+                                            "argument for '{}' does not fit its type",
+                                            argument.parameter_semantic_key
+                                        )));
+                                    }
+                                }
                             }
                         }
                         ScenarioItemNode::Expect { expression, .. } => {
-                            check_expression(expression, keys)?;
+                            if runs == 0 {
+                                return Err(ProtocolInvariantError::Model(
+                                    "expect items follow a run".to_owned(),
+                                ));
+                            }
+                            check_expression(expression, keys, &[])?;
                         }
                     }
                 }
@@ -1898,9 +2565,46 @@ fn collect_model_locations<'a>(model: &'a CheckedModel, locations: &mut Vec<&'a 
         match node {
             ExpressionNode::Integer { location, .. }
             | ExpressionNode::Boolean { location, .. }
+            | ExpressionNode::Decimal { location, .. }
+            | ExpressionNode::String { location, .. }
             | ExpressionNode::EnumMember { location, .. } => locations.push(location),
+            ExpressionNode::InstanceList {
+                items, location, ..
+            } => {
+                locations.extend(items.iter().map(|item| &item.location));
+                locations.push(location);
+            }
+            ExpressionNode::Call {
+                arguments,
+                location,
+                ..
+            } => {
+                for argument in arguments {
+                    expression(argument, locations);
+                }
+                locations.push(location);
+            }
+            ExpressionNode::Aggregate {
+                source,
+                filters,
+                value,
+                location,
+                ..
+            } => {
+                path_locations(source, locations);
+                for node in filters.iter().chain(value.as_deref()) {
+                    expression(node, locations);
+                }
+                locations.push(location);
+            }
             ExpressionNode::Path(path) => path_locations(path, locations),
             ExpressionNode::Binary {
+                left,
+                right,
+                location,
+                ..
+            }
+            | ExpressionNode::Arithmetic {
                 left,
                 right,
                 location,
@@ -1917,6 +2621,9 @@ fn collect_model_locations<'a>(model: &'a CheckedModel, locations: &mut Vec<&'a 
                 locations.push(location);
             }
             ExpressionNode::Not {
+                operand, location, ..
+            }
+            | ExpressionNode::Negate {
                 operand, location, ..
             } => {
                 expression(operand, locations);
@@ -1969,6 +2676,12 @@ fn collect_model_locations<'a>(model: &'a CheckedModel, locations: &mut Vec<&'a 
                 for parameter in &node.parameters {
                     locations.push(&parameter.location);
                 }
+                if let Some(idempotency) = &node.idempotency {
+                    for key in &idempotency.keys {
+                        path_locations(key, locations);
+                    }
+                    locations.push(&idempotency.location);
+                }
                 for clause in &node.clauses {
                     locations.push(&clause.location);
                     for clause_expression in &clause.expressions {
@@ -1977,6 +2690,31 @@ fn collect_model_locations<'a>(model: &'a CheckedModel, locations: &mut Vec<&'a 
                             ClauseExpressionNode::Assignment(node) => assignment(node, locations),
                         }
                     }
+                }
+            }
+            DeclarationNode::Lifecycle(node) => {
+                locations.push(&node.location);
+                for container in &node.container_path {
+                    locations.push(&container.location);
+                }
+                for state in node.initial_states.iter().chain(&node.final_states) {
+                    locations.push(&state.location);
+                }
+                for (from, to) in &node.transitions {
+                    locations.push(&from.location);
+                    locations.push(&to.location);
+                }
+            }
+            DeclarationNode::Dispatch(node) => {
+                locations.push(&node.location);
+                for container in &node.container_path {
+                    locations.push(&container.location);
+                }
+                for parameter in &node.parameters {
+                    locations.push(&parameter.location);
+                }
+                for handler in &node.handlers {
+                    locations.push(&handler.location);
                 }
             }
             DeclarationNode::Scenario(node) => {
@@ -2000,6 +2738,9 @@ fn collect_model_locations<'a>(model: &'a CheckedModel, locations: &mut Vec<&'a 
                         } => {
                             for argument in arguments {
                                 locations.push(&argument.location);
+                                if let RunArgumentBinding::Value(value) = &argument.binding {
+                                    expression(value, locations);
+                                }
                             }
                             locations.push(location);
                         }
@@ -2085,6 +2826,16 @@ fn type_ref_json(type_ref: &TypeRef) -> Json {
             ("kind", Json::string("entity")),
             ("semantic_key", Json::string(semantic_key)),
         ]),
+        TypeRef::Money { currency } => Json::Object(vec![
+            ("kind", Json::string("money")),
+            ("currency", Json::string(currency)),
+        ]),
+        TypeRef::List {
+            element_semantic_key,
+        } => Json::Object(vec![
+            ("kind", Json::string("list")),
+            ("element_semantic_key", Json::string(element_semantic_key)),
+        ]),
     }
 }
 
@@ -2125,6 +2876,116 @@ fn expression_json(expression: &ExpressionNode) -> Json {
             ("location", location_json(location)),
         ]),
         ExpressionNode::Path(path) => path_expression_json(path),
+        ExpressionNode::Decimal {
+            value,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("decimal")),
+            ("value", Json::string(value)),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::String {
+            value,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("string")),
+            ("value", Json::string(value)),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::InstanceList {
+            items,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("instance_list")),
+            (
+                "items",
+                Json::Array(
+                    items
+                        .iter()
+                        .map(|item| {
+                            Json::Object(vec![
+                                ("name", Json::string(&item.name)),
+                                ("location", location_json(&item.location)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::Negate {
+            operand,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("negate")),
+            ("operand", expression_json(operand)),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::Arithmetic {
+            operator,
+            left,
+            right,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("arithmetic")),
+            ("operator", Json::string(operator)),
+            ("left", expression_json(left)),
+            ("right", expression_json(right)),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::Call {
+            function,
+            arguments,
+            resolved_type,
+            location,
+        } => Json::Object(vec![
+            ("kind", Json::string("call")),
+            ("function", Json::string(function)),
+            (
+                "arguments",
+                Json::Array(arguments.iter().map(expression_json).collect()),
+            ),
+            ("resolved_type", type_ref_json(resolved_type)),
+            ("location", location_json(location)),
+        ]),
+        ExpressionNode::Aggregate {
+            function,
+            row,
+            row_type,
+            source,
+            filters,
+            value,
+            resolved_type,
+            location,
+        } => {
+            let mut members = vec![
+                ("kind", Json::string("aggregate")),
+                ("function", Json::string(function)),
+                ("row", Json::string(row)),
+                ("row_type", type_ref_json(row_type)),
+                ("source", path_expression_json(source)),
+                (
+                    "where",
+                    Json::Array(filters.iter().map(expression_json).collect()),
+                ),
+            ];
+            if let Some(value) = value {
+                members.push(("value", expression_json(value)));
+            }
+            members.push(("resolved_type", type_ref_json(resolved_type)));
+            members.push(("location", location_json(location)));
+            Json::Object(members)
+        }
         ExpressionNode::Binary {
             operator,
             left,
@@ -2182,6 +3043,11 @@ fn path_expression_json(path: &PathExpressionNode) -> Json {
             ("name", Json::string(name)),
             ("type", type_ref_json(instance_type)),
         ]),
+        PathRootNode::Row { name, row_type } => Json::Object(vec![
+            ("kind", Json::string("row")),
+            ("name", Json::string(name)),
+            ("type", type_ref_json(row_type)),
+        ]),
     };
     Json::Object(vec![
         ("kind", Json::string("path")),
@@ -2229,6 +3095,50 @@ fn container_path_json(container_path: &[ContainerRef]) -> Json {
             })
             .collect(),
     )
+}
+
+fn parameters_json(parameters: &[ParameterNode], owner_member: &'static str) -> Json {
+    Json::Array(
+        parameters
+            .iter()
+            .map(|parameter| {
+                Json::Object(vec![
+                    ("kind", Json::string("parameter")),
+                    ("node_id", Json::string(&parameter.node_id)),
+                    ("semantic_key", Json::string(&parameter.semantic_key)),
+                    ("name", Json::string(&parameter.name)),
+                    ("location", location_json(&parameter.location)),
+                    (owner_member, Json::string(&parameter.owner_semantic_key)),
+                    ("type", type_ref_json(&parameter.parameter_type)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn state_ref_json(state: &StateRefNode) -> Json {
+    Json::Object(vec![
+        (
+            "member_semantic_key",
+            Json::string(&state.member_semantic_key),
+        ),
+        ("location", location_json(&state.location)),
+    ])
+}
+
+fn run_argument_json(argument: &RunArgumentNode) -> Json {
+    Json::Object(vec![
+        match &argument.binding {
+            RunArgumentBinding::Instance(name) => ("name", Json::string(name)),
+            RunArgumentBinding::Value(value) => ("value", expression_json(value)),
+        },
+        (
+            "parameter_semantic_key",
+            Json::string(&argument.parameter_semantic_key),
+        ),
+        ("type", type_ref_json(&argument.argument_type)),
+        ("location", location_json(&argument.location)),
+    ])
 }
 
 fn declaration_json(declaration: &DeclarationNode) -> Json {
@@ -2289,8 +3199,112 @@ fn declaration_json(declaration: &DeclarationNode) -> Json {
                 Json::Array(node.invariants.iter().map(expression_json).collect()),
             ),
         ]),
-        DeclarationNode::Action(node) => Json::Object(vec![
-            ("kind", Json::string("action")),
+        DeclarationNode::Action(node) => {
+            let mut members = vec![
+                ("kind", Json::string("action")),
+                ("node_id", Json::string(&node.node_id)),
+                ("semantic_key", Json::string(&node.semantic_key)),
+                ("name", Json::string(&node.name)),
+                ("location", location_json(&node.location)),
+                ("container_path", container_path_json(&node.container_path)),
+                (
+                    "parameters",
+                    parameters_json(&node.parameters, "action_semantic_key"),
+                ),
+                (
+                    "clauses",
+                    Json::Array(
+                        node.clauses
+                            .iter()
+                            .map(|clause| {
+                                Json::Object(vec![
+                                    ("kind", Json::string("clause")),
+                                    ("clause_kind", Json::string(clause.clause_kind)),
+                                    ("state_phase", Json::string(clause.state_phase)),
+                                    (
+                                        "expressions",
+                                        Json::Array(
+                                            clause
+                                                .expressions
+                                                .iter()
+                                                .map(|expression| match expression {
+                                                    ClauseExpressionNode::Predicate(node) => {
+                                                        Json::Object(vec![
+                                                            ("kind", Json::string("predicate")),
+                                                            ("expression", expression_json(node)),
+                                                        ])
+                                                    }
+                                                    ClauseExpressionNode::Assignment(node) => {
+                                                        Json::Object(vec![
+                                                            ("kind", Json::string("assignment")),
+                                                            ("assignment", assignment_json(node)),
+                                                        ])
+                                                    }
+                                                })
+                                                .collect(),
+                                        ),
+                                    ),
+                                    ("location", location_json(&clause.location)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(idempotency) = &node.idempotency {
+                members.push((
+                    "idempotency",
+                    Json::Object(vec![
+                        (
+                            "keys",
+                            Json::Array(
+                                idempotency.keys.iter().map(path_expression_json).collect(),
+                            ),
+                        ),
+                        ("location", location_json(&idempotency.location)),
+                    ]),
+                ));
+            }
+            Json::Object(members)
+        }
+        DeclarationNode::Lifecycle(node) => Json::Object(vec![
+            ("kind", Json::string("lifecycle")),
+            ("node_id", Json::string(&node.node_id)),
+            ("semantic_key", Json::string(&node.semantic_key)),
+            ("name", Json::string(&node.name)),
+            ("location", location_json(&node.location)),
+            ("container_path", container_path_json(&node.container_path)),
+            (
+                "entity_semantic_key",
+                Json::string(&node.entity_semantic_key),
+            ),
+            ("field_semantic_key", Json::string(&node.field_semantic_key)),
+            ("enum_semantic_key", Json::string(&node.enum_semantic_key)),
+            (
+                "initial_states",
+                Json::Array(node.initial_states.iter().map(state_ref_json).collect()),
+            ),
+            (
+                "final_states",
+                Json::Array(node.final_states.iter().map(state_ref_json).collect()),
+            ),
+            (
+                "transitions",
+                Json::Array(
+                    node.transitions
+                        .iter()
+                        .map(|(from, to)| {
+                            Json::Object(vec![
+                                ("from", state_ref_json(from)),
+                                ("to", state_ref_json(to)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        DeclarationNode::Dispatch(node) => Json::Object(vec![
+            ("kind", Json::string("dispatch")),
             ("node_id", Json::string(&node.node_id)),
             ("semantic_key", Json::string(&node.semantic_key)),
             ("name", Json::string(&node.name)),
@@ -2298,60 +3312,20 @@ fn declaration_json(declaration: &DeclarationNode) -> Json {
             ("container_path", container_path_json(&node.container_path)),
             (
                 "parameters",
-                Json::Array(
-                    node.parameters
-                        .iter()
-                        .map(|parameter| {
-                            Json::Object(vec![
-                                ("kind", Json::string("parameter")),
-                                ("node_id", Json::string(&parameter.node_id)),
-                                ("semantic_key", Json::string(&parameter.semantic_key)),
-                                ("name", Json::string(&parameter.name)),
-                                ("location", location_json(&parameter.location)),
-                                (
-                                    "action_semantic_key",
-                                    Json::string(&parameter.action_semantic_key),
-                                ),
-                                ("type", type_ref_json(&parameter.parameter_type)),
-                            ])
-                        })
-                        .collect(),
-                ),
+                parameters_json(&node.parameters, "dispatch_semantic_key"),
             ),
             (
-                "clauses",
+                "handlers",
                 Json::Array(
-                    node.clauses
+                    node.handlers
                         .iter()
-                        .map(|clause| {
+                        .map(|handler| {
                             Json::Object(vec![
-                                ("kind", Json::string("clause")),
-                                ("clause_kind", Json::string(clause.clause_kind)),
-                                ("state_phase", Json::string(clause.state_phase)),
                                 (
-                                    "expressions",
-                                    Json::Array(
-                                        clause
-                                            .expressions
-                                            .iter()
-                                            .map(|expression| match expression {
-                                                ClauseExpressionNode::Predicate(node) => {
-                                                    Json::Object(vec![
-                                                        ("kind", Json::string("predicate")),
-                                                        ("expression", expression_json(node)),
-                                                    ])
-                                                }
-                                                ClauseExpressionNode::Assignment(node) => {
-                                                    Json::Object(vec![
-                                                        ("kind", Json::string("assignment")),
-                                                        ("assignment", assignment_json(node)),
-                                                    ])
-                                                }
-                                            })
-                                            .collect(),
-                                    ),
+                                    "action_semantic_key",
+                                    Json::string(&handler.action_semantic_key),
                                 ),
-                                ("location", location_json(&clause.location)),
+                                ("location", location_json(&handler.location)),
                             ])
                         })
                         .collect(),
@@ -2380,35 +3354,22 @@ fn declaration_json(declaration: &DeclarationNode) -> Json {
                                 ("location", location_json(location)),
                             ]),
                             ScenarioItemNode::Run {
-                                action_semantic_key,
+                                target,
                                 arguments,
                                 location,
                             } => Json::Object(vec![
                                 ("kind", Json::string("run")),
-                                ("action_semantic_key", Json::string(action_semantic_key)),
+                                match target {
+                                    RunTargetNode::Action { semantic_key } => {
+                                        ("action_semantic_key", Json::string(semantic_key))
+                                    }
+                                    RunTargetNode::Dispatch { semantic_key } => {
+                                        ("dispatch_semantic_key", Json::string(semantic_key))
+                                    }
+                                },
                                 (
                                     "arguments",
-                                    Json::Array(
-                                        arguments
-                                            .iter()
-                                            .map(|argument| {
-                                                Json::Object(vec![
-                                                    ("name", Json::string(&argument.name)),
-                                                    (
-                                                        "parameter_semantic_key",
-                                                        Json::string(
-                                                            &argument.parameter_semantic_key,
-                                                        ),
-                                                    ),
-                                                    (
-                                                        "type",
-                                                        type_ref_json(&argument.argument_type),
-                                                    ),
-                                                    ("location", location_json(&argument.location)),
-                                                ])
-                                            })
-                                            .collect(),
-                                    ),
+                                    Json::Array(arguments.iter().map(run_argument_json).collect()),
                                 ),
                                 ("location", location_json(location)),
                             ]),

@@ -9,6 +9,7 @@ morva check [--strict] <file-or-directory>  Parse and run current semantic check
 morva parse <file-or-directory>  Print declarations, enum members, fields, parameters, and clauses
 morva inspect <file-or-directory>  Print a stable text summary of the semantic model
 morva simulate [--strict] <file-or-directory> <scenario>  Run one checked scenario in memory
+morva export <file>  Print the checked-semantics protocol document (always JSON)
 morva capabilities  Print the authoritative capability inventory
 morva help          Show concise usage
 ```
@@ -21,6 +22,16 @@ behaviors, and explicitly unsupported categories. Repeat runs are
 byte-identical and exit `0`. The listed container and soft behavior categories
 are the same constants the parser and `check`/`inspect` warnings use, so the
 inventory cannot drift from executable behavior without failing tests.
+
+`export` prints the canonical `morva.checked-semantics` v1 document of one file:
+the source with its SHA-256 revision, findings, coverage, and, when the model is
+valid, the complete checked model with resolved names and types. An invalid model
+still prints a document with its findings and exits `1`. A directory is a usage
+error, because the protocol covers single files. `--format json` is accepted and
+changes nothing. Only the file name enters the document, never its path.
+
+`simulate` takes a qualified scenario name (`Payouts.Replay`) or a short name that
+is unique in the whole system. `inspect` lists names in qualified form.
 
 `check`, `parse`, and `inspect` all parse and run the current semantic checker before
 producing success output. `parse` prints the typed AST surface that Morva currently
@@ -67,7 +78,7 @@ A directory is a flat Morva project. Discovery includes only direct-child regula
 files whose extension is exactly lowercase `.morva`, ignores other files,
 subdirectories, and symlinks, and sorts candidates by filename bytes. Every file
 must contain exactly one top-level `system` with the same name. Morva merges only
-their child declarations and retains the existing global short-name rules. It reads
+their child declarations and keeps module scopes as written. It reads
 all candidates before model output; an empty directory, invalid UTF-8, or discovery/
 read failure exits `2` without partial stdout. Model errors exit `1` and identify the
 responsible file with its local line, column, excerpt, and marker.
@@ -90,10 +101,10 @@ Notice diagnostics in `check --format json` always carry `support`,
 notice, in which case `severity` is `error`, `reason` is
 `critical_declaration_not_executed`, and `success` is `false`. The
 `capabilities` payload adds `support_levels` and `construct_support`
-(`construct`, `level`, `criticality`); the inventory version is `2`.
+(`construct`, `level`, `criticality`); the inventory version is `7`.
 
 
-All five commands accept `--format json`. Machine output writes exactly one
+All commands accept `--format json`. Machine output writes exactly one
 versioned JSON envelope to stdout and nothing to stderr:
 
 ```json

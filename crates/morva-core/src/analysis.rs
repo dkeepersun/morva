@@ -208,7 +208,7 @@ impl AnalysisReport {
 pub fn analyze(document: &Document) -> AnalysisReport {
     let errors = crate::semantic::check(document);
     let mut notices = Vec::new();
-    collect_notices(&document.declarations, &mut notices);
+    collect_notices(&crate::qualified(document).declarations, &mut notices);
     notices.sort_by_key(|notice| (notice.span.start, notice.span.end));
     AnalysisReport { errors, notices }
 }

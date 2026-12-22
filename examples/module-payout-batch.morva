@@ -1,0 +1,57 @@
+/* 模块、lifecycle 与 forall/exists 合在一起的最小例子。
+   Orders 只管明细，Payouts 引入明细并按批出款；一批只有在
+   每条明细都已审核、且至少有一条明细时才能出款。 */
+system PayoutBatch {
+  module Orders {
+    enum State {
+      Draft
+      Reviewed
+      Paid
+    }
+
+    entity Line {
+      amount: Money<PHP>
+      state: State
+    }
+
+    lifecycle LineFlow for Line.state {
+      initial Draft
+      final Paid
+      Draft -> Reviewed
+      Reviewed -> Paid
+    }
+
+    action Review(line: Line) {
+      requires line.state == Draft
+      effects line.state = Reviewed
+    }
+  }
+
+  module Payouts {
+    import Orders.Line as Item
+
+    entity Batch {
+      lines: List<Item>
+      total: Money<PHP>
+    }
+
+    action Pay(batch: Batch) {
+      requires exists(line in batch.lines)
+      requires forall(line in batch.lines, line.state == Reviewed)
+      requires forall(line in batch.lines, line.amount > 0)
+      effects batch.total = sum(line in batch.lines, line.amount)
+    }
+  }
+
+  scenario ReviewThenPay {
+    given batch.lines = [a, b]
+    given batch.total = 0
+    given a.amount = 100
+    given a.state = Draft
+    given b.amount = 250
+    given b.state = Reviewed
+    run Orders.Review(a)
+    run Payouts.Pay(batch)
+    expect batch.total == 350
+  }
+}

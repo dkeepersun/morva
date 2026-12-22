@@ -83,10 +83,8 @@ fn check_parse_and_inspect_the_example() {
     let checked = morva(&["check", path]);
     assert!(checked.status.success(), "{}", text(&checked.stderr));
     assert_eq!(text(&checked.stdout), format!("ok: {path}\n"));
-    assert_eq!(
-        text(&checked.stderr).matches("warning[MORVA5001]").count(),
-        1
-    );
+    // `module Orders` is a real scope, not an unmodeled container.
+    assert!(!text(&checked.stderr).contains("MORVA5001"));
     assert_eq!(
         text(&checked.stderr).matches("warning[MORVA5002]").count(),
         2
@@ -106,7 +104,7 @@ fn check_parse_and_inspect_the_example() {
     assert!(inspected.status.success(), "{}", text(&inspected.stderr));
     assert_eq!(
         text(&inspected.stdout),
-        "system: Shop\nenums: 1\n  OrderStatus: 3 member(s)\nentities: 1\n  Order: 2 field(s), 0 invariant(s)\nactions: 1\n  Confirm: 1 parameter(s), 1 requires, 1 effects, 1 ensures, 0 invariants\nscenarios: 1\n  NormalConfirmation: 1 given(s), 1 run, 1 expect(s)\nunmodeled: 3 item(s)\n  compatibility containers: 1\n    module Orders\n  action soft behaviors: 2\n    Confirm: idempotent\n    Confirm: implementation_hint\n"
+        "system: Shop\nenums: 1\n  OrderStatus: 3 member(s)\nentities: 1\n  Orders.Order: 2 field(s), 0 invariant(s)\nactions: 1\n  Orders.Confirm: 1 parameter(s), 1 requires, 1 effects, 1 ensures, 0 invariants\nscenarios: 1\n  Orders.NormalConfirmation: 1 given(s), 1 run, 1 expect(s)\nunmodeled: 2 item(s)\n  compatibility containers: 0\n  action soft behaviors: 2\n    Orders.Confirm: idempotent\n    Orders.Confirm: implementation_hint\n"
     );
     assert!(text(&inspected.stderr).is_empty());
 }
@@ -122,7 +120,7 @@ fn inspect_lists_unmodeled_project_content_in_stable_file_and_source_order() {
     write_project_source(
         &project,
         "20-second.morva",
-        b"system Shop {\n  module Billing {}\n  action Load {\n    timeout 5\n  }\n}\n",
+        b"system Shop {\n  service Billing {}\n  action Load {\n    timeout 5\n  }\n}\n",
     );
     let path = project.to_str().unwrap();
     let first = morva(&["inspect", path]);
@@ -134,7 +132,7 @@ fn inspect_lists_unmodeled_project_content_in_stable_file_and_source_order() {
         .1;
     assert_eq!(
         summary,
-        "  compatibility containers: 2\n    policy Refunds\n    module Billing\n  action soft behaviors: 3\n    Save: retry\n    Save: atomic\n    Load: timeout\n"
+        "  compatibility containers: 2\n    policy Refunds\n    service Billing\n  action soft behaviors: 3\n    Save: retry\n    Save: atomic\n    Load: timeout\n"
     );
     let second = morva(&["inspect", path]);
     assert_eq!(first.stdout, second.stdout);
@@ -558,7 +556,7 @@ fn simulate_reports_the_example_transition_and_passes() {
     ]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
-    assert!(stdout.contains("action: Confirm"));
+    assert!(stdout.contains("action: Orders.Confirm"));
     assert!(stdout.contains("order.status: Pending -> Confirmed"));
     assert!(stdout.contains("requires: PASS"));
     assert!(stdout.contains("expects: PASS"));
@@ -1056,7 +1054,7 @@ fn token_split_comment_cli_diagnostic_marks_the_triggering_opener() {
 
 #[test]
 fn check_renders_compatibility_warning_without_failing() {
-    let source = b"system Shop {\n  module Orders {}\n}\n";
+    let source = b"system Shop {\n  service Orders {}\n}\n";
     let path = temporary_model("compat-warning", source);
     let output = morva(&["check", path.to_str().unwrap()]);
     fs::remove_file(&path).unwrap();
@@ -1068,12 +1066,12 @@ fn check_renders_compatibility_warning_without_failing() {
     );
     let stderr = text(&output.stderr);
     assert!(stderr.contains(
-        "warning[MORVA5001]: compatibility module 'Orders' is parsed but not semantically validated"
+        "warning[MORVA5001]: compatibility service 'Orders' is parsed but not semantically validated"
     ));
-    assert!(stderr.contains(":2:10"), "{stderr}");
+    assert!(stderr.contains(":2:11"), "{stderr}");
     let (excerpt, marker) = diagnostic_content(&stderr, 2);
-    assert_eq!(excerpt, "  module Orders {}");
-    assert_eq!(marker, "         ^^^^^^");
+    assert_eq!(excerpt, "  service Orders {}");
+    assert_eq!(marker, "          ^^^^^^");
 }
 
 #[test]
@@ -1083,7 +1081,7 @@ fn project_check_maps_compatibility_warning_to_the_responsible_file() {
     write_project_source(
         &project,
         "20-compat.morva",
-        b"system Shop {\n  module Orders {}\n}\n",
+        b"system Shop {\n  service Orders {}\n}\n",
     );
 
     let output = morva(&["check", project.to_str().unwrap()]);
@@ -1094,16 +1092,16 @@ fn project_check_maps_compatibility_warning_to_the_responsible_file() {
     );
     let stderr = text(&output.stderr);
     assert_eq!(stderr.matches("warning[MORVA5001]").count(), 1);
-    assert!(stderr.contains("20-compat.morva:2:10"), "{stderr}");
+    assert!(stderr.contains("20-compat.morva:2:11"), "{stderr}");
     assert!(!stderr.contains("10-empty.morva:"), "{stderr}");
     let (excerpt, marker) = diagnostic_content(&stderr, 2);
-    assert_eq!(excerpt, "  module Orders {}");
-    assert_eq!(marker, "         ^^^^^^");
+    assert_eq!(excerpt, "  service Orders {}");
+    assert_eq!(marker, "          ^^^^^^");
 }
 
 #[test]
 fn compatibility_warning_and_semantic_error_are_both_rendered() {
-    let source = b"system Shop {\n  module Orders {}\n  entity Item { value: Missing }\n}\n";
+    let source = b"system Shop {\n  service Orders {}\n  entity Item { value: Missing }\n}\n";
     let path = temporary_model("compat-warning-error", source);
     let output = morva(&["check", path.to_str().unwrap()]);
     fs::remove_file(path).unwrap();
@@ -1236,10 +1234,12 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v6\n"));
-    assert!(stdout.contains("\ndeclarations: system, entity, enum, action, dispatch, scenario\n"));
+    assert!(stdout.starts_with("capabilities: v7\n"));
     assert!(stdout.contains(
-        "\nexpression forms: path reference, Integer literal, Boolean literal, string literal (one line; \\\" \\\\ \\n \\t escapes), binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call, aggregate over a list (sum, count, where), list of instances (scenario given only)\n"
+        "\ndeclarations: system, module, entity, enum, lifecycle, action, dispatch, scenario\n"
+    ));
+    assert!(stdout.contains(
+        "\nexpression forms: path reference, Integer literal, Boolean literal, string literal (one line; \\\" \\\\ \\n \\t escapes), binary comparison, Boolean negation, grouped predicate, Boolean disjunction (left-associative, short-circuit), arithmetic (+, -, * and unary -, checked for overflow), grouped arithmetic, built-in function call, aggregate over a list (sum, count, where), quantifier over a list (forall, exists, where; simulated, never statically solved), list of instances (scenario given only)\n"
     ));
     assert!(stdout.contains("\narithmetic operators: +, -, *\n"));
     assert!(stdout.contains(
@@ -1251,7 +1251,7 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
         "\nsimulation phases: givens, initial invariants, requires, effects, final invariants, ensures, expects\n"
     ));
     assert!(stdout.contains(
-        "\ncompatibility containers (parsed, not validated): module, service, event, flow, lifecycle, policy\n"
+        "\ncompatibility containers (parsed, not validated): service, event, flow, policy\n"
     ));
     assert!(stdout.contains(
         "\naction soft behaviors (parsed, not validated or executed): atomic, idempotent, timeout, retry, implementation_hint\n"
@@ -1313,7 +1313,7 @@ fn json_check_emits_one_versioned_envelope_for_a_clean_model() {
 
 #[test]
 fn json_check_reports_structured_diagnostics_with_locations() {
-    let path = temporary_model("json-warn", b"system Shop {\n  module Compat {}\n}\n");
+    let path = temporary_model("json-warn", b"system Shop {\n  service Compat {}\n}\n");
     let path_text = path.to_str().expect("UTF-8 path").to_owned();
     let first = morva(&["check", "--format", "json", &path_text]);
     let second = morva(&["check", "--format", "json", &path_text]);
@@ -1326,8 +1326,8 @@ fn json_check_reports_structured_diagnostics_with_locations() {
     assert!(stdout.contains("\"severity\": \"warning\""));
     assert!(stdout.contains("\"code\": \"MORVA5001\""));
     assert!(stdout.contains("\"line\": 2"));
-    assert!(stdout.contains("\"column\": 10"));
-    assert!(stdout.contains("\"start\": 23"));
+    assert!(stdout.contains("\"column\": 11"));
+    assert!(stdout.contains("\"start\": 24"));
 
     let broken = temporary_model(
         "json-error",
@@ -1398,7 +1398,7 @@ fn json_check_uses_a_machine_error_envelope_for_input_and_usage_errors() {
 fn json_parse_emits_the_structured_ast_with_recursive_boolean_nodes() {
     let path = temporary_model(
         "json-ast",
-        b"system Shop {\r\n  // comment\r\n  entity Order { vip: Boolean\r\n    paid: Boolean }\r\n  module Compat {}\r\n  action Ship(order: Order) {\r\n    requires !order.paid || order.vip\r\n    implementation_hint { secret body }\r\n  }\r\n}\r\n",
+        b"system Shop {\r\n  // comment\r\n  entity Order { vip: Boolean\r\n    paid: Boolean }\r\n  service Compat {}\r\n  action Ship(order: Order) {\r\n    requires !order.paid || order.vip\r\n    implementation_hint { secret body }\r\n  }\r\n}\r\n",
     );
     let path_text = path.to_str().expect("UTF-8 path").to_owned();
     let first = morva(&["parse", "--format", "json", &path_text]);
@@ -1412,7 +1412,7 @@ fn json_parse_emits_the_structured_ast_with_recursive_boolean_nodes() {
     assert!(stdout.contains("\"kind\": \"or\""));
     assert!(stdout.contains("\"kind\": \"not\""));
     assert!(stdout.contains("\"kind\": \"container\""));
-    assert!(stdout.contains("\"container_kind\": \"module\""));
+    assert!(stdout.contains("\"container_kind\": \"service\""));
     assert!(stdout.contains("\"behavior\": \"implementation_hint\""));
     assert!(
         !stdout.contains("secret body"),
@@ -1506,12 +1506,12 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 6"));
+    assert!(stdout.contains("\"version\": 7"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",
         "\"simulation_phases\": [\n      \"givens\",",
-        "\"compatibility_containers\": [\n      \"module\",",
+        "\"compatibility_containers\": [\n      \"service\",",
         "\"soft_behaviors\": [\n      \"atomic\",",
         "\"unsupported\": [",
         "\"alias\": \"Bool\"",
@@ -1521,7 +1521,9 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     // The JSON view consumes the same core inventory as the human view.
     let human = morva(&["capabilities"]);
     let human_text = text(&human.stdout);
-    assert!(human_text.contains("declarations: system, entity, enum, action, dispatch, scenario"));
+    assert!(human_text.contains(
+        "declarations: system, module, entity, enum, lifecycle, action, dispatch, scenario"
+    ));
     assert!(stdout.contains("\"scenario\"\n    ],"));
 }
 
@@ -1538,8 +1540,8 @@ fn json_simulate_reports_the_seven_phases_and_typed_values() {
     assert!(stdout.contains("\"command\": \"simulate\""));
     assert!(stdout.contains("\"success\": true"));
     assert!(stdout.contains("\"system\": \"Shop\""));
-    assert!(stdout.contains("\"scenario\": \"NormalConfirmation\""));
-    assert!(stdout.contains("\"action\": \"Confirm\""));
+    assert!(stdout.contains("\"scenario\": \"Orders.NormalConfirmation\""));
+    assert!(stdout.contains("\"action\": \"Orders.Confirm\""));
     for phase in [
         "givens",
         "initial invariants",
@@ -1664,4 +1666,41 @@ fn multi_run_scenarios_report_each_step_and_the_first_failed_step() {
     assert!(stdout.contains("\"failed_step\": 2"));
     assert!(stdout.contains("\"step\": 2"));
     assert!(stdout.contains("\"outcome\": \"rejected\""));
+}
+
+#[test]
+fn export_prints_the_checked_semantics_document() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/payout-replay.morva"
+    );
+    let run = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_morva"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let valid = run(&["export", example]);
+    assert_eq!(valid.status.code(), Some(0));
+    let json = text(&valid.stdout);
+    assert!(json.starts_with("{\n  \"protocol\": \"morva.checked-semantics\""));
+    assert!(json.contains("\"name\": \"payout-replay.morva\""));
+    assert!(!json.contains("examples/"), "the path stays private");
+    assert_eq!(
+        run(&["export", example, "--format", "json"]).stdout,
+        valid.stdout
+    );
+
+    let broken = std::env::temp_dir().join(format!("morva-export-{}.morva", std::process::id()));
+    std::fs::write(&broken, "system S { entity E { a: Missing } }\n").unwrap();
+    let invalid = run(&["export", broken.to_str().unwrap()]);
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(text(&invalid.stdout).contains("\"status\": \"invalid\""));
+
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/order-project");
+    let project = run(&["export", directory]);
+    assert_eq!(project.status.code(), Some(2));
+    assert!(text(&project.stdout).contains("export takes one .morva file"));
+    assert_eq!(run(&["export", "/missing.morva"]).status.code(), Some(2));
 }

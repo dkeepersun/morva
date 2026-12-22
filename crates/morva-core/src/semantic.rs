@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::Diagnostic;
 use crate::ast::*;
+use crate::resolve::qualification_hint;
 
 #[derive(Clone, Copy)]
 enum TypeDeclaration<'a> {
@@ -18,8 +19,12 @@ impl TypeDeclaration<'_> {
     }
 }
 
+/// Declared lifecycles by governed entity (qualified name) and field.
+pub(crate) type LifecycleIndex<'a> = HashMap<(&'a str, &'a str), &'a Lifecycle>;
+
 pub(crate) struct TypeIndex<'a> {
     declarations: HashMap<&'a str, Vec<TypeDeclaration<'a>>>,
+    lifecycles: LifecycleIndex<'a>,
 }
 
 struct ExecutableIndex<'a> {
@@ -58,7 +63,8 @@ pub(crate) enum ResolvedType<'a> {
     Enum(&'a Enum),
     /// Integer amount in the currency's minor unit, e.g. `Money<PHP>`.
     Money(Currency),
-    /// `List<Entity>`: rows read only through `sum` and `count` (DKS-1190).
+    /// `List<Entity>`: rows read only through `sum`, `count`,
+    /// `forall` and `exists` (DKS-1190, DKS-1639).
     List(&'a Entity),
 }
 
@@ -164,7 +170,9 @@ enum Operand<'a, 'b> {
 }
 
 pub(crate) fn check(document: &Document) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+    let resolution = crate::resolve::resolve(document);
+    let document = resolution.document.as_ref();
+    let mut diagnostics = resolution.diagnostics;
     let top_level_systems = document
         .declarations
         .iter()
@@ -181,8 +189,10 @@ pub(crate) fn check(document: &Document) -> Vec<Diagnostic> {
     find_nested_systems(&document.declarations, true, &mut diagnostics);
     let mut index = TypeIndex {
         declarations: HashMap::new(),
+        lifecycles: HashMap::new(),
     };
     collect_types(&document.declarations, &mut index);
+    collect_lifecycles(&document.declarations, &mut index.lifecycles);
     check_global_type_ambiguities(&index, &mut diagnostics);
     let mut executables = ExecutableIndex {
         actions: HashMap::new(),
@@ -319,6 +329,21 @@ fn find_nested_systems(
     }
 }
 
+/// The first lifecycle of a field wins; the checker reports later ones.
+pub(crate) fn collect_lifecycles<'a>(
+    declarations: &'a [Declaration],
+    index: &mut LifecycleIndex<'a>,
+) {
+    for declaration in declarations {
+        if let Declaration::Lifecycle(lifecycle) = declaration {
+            index
+                .entry((&lifecycle.entity.text, &lifecycle.field.text))
+                .or_insert(lifecycle);
+        }
+        collect_lifecycles(declaration.declarations(), index);
+    }
+}
+
 pub(crate) fn collect_types<'a>(declarations: &'a [Declaration], index: &mut TypeIndex<'a>) {
     for declaration in declarations {
         match declaration {
@@ -358,6 +383,7 @@ fn check_scope(
         match declaration {
             Declaration::Entity(entity) => check_entity(entity, index, diagnostics),
             Declaration::Enum(enumeration) => check_enum(enumeration, diagnostics),
+            Declaration::Lifecycle(lifecycle) => check_lifecycle(lifecycle, index, diagnostics),
             Declaration::Action(action) => check_action(action, index, diagnostics),
             Declaration::Scenario(scenario) => {
                 check_scenario(scenario, index, executables, diagnostics)
@@ -365,7 +391,7 @@ fn check_scope(
             Declaration::Dispatch(dispatch) => {
                 check_dispatch(dispatch, index, executables, diagnostics)
             }
-            Declaration::System(_) | Declaration::Container(_) => {}
+            Declaration::System(_) | Declaration::Container(_) | Declaration::Module(_) => {}
         }
         check_scope(
             declaration.declarations(),
@@ -388,6 +414,17 @@ fn check_scenario(
     diagnostics[first_scenario_diagnostic..].sort_by_key(|diagnostic| diagnostic.span.start);
 }
 
+fn run_target_hint(name: &str, executables: &ExecutableIndex<'_>) -> String {
+    qualification_hint(
+        executables
+            .actions
+            .keys()
+            .chain(executables.dispatches.keys())
+            .copied(),
+        name,
+    )
+}
+
 /// The parameters of a run target: an action, or a dispatch whose handlers
 /// all share its parameter types.
 fn run_target<'a>(
@@ -404,7 +441,10 @@ fn run_target<'a>(
         (None, None) => {
             diagnostics.push(Diagnostic::new(
                 "MORVA3006",
-                format!("unknown action '{name}'"),
+                format!(
+                    "unknown action '{name}'{}",
+                    run_target_hint(name, executables)
+                ),
                 run.action.span,
             ));
             return None;
@@ -665,7 +705,11 @@ fn check_dispatch(
         let Some(actions) = executables.actions.get(handler.text.as_str()) else {
             diagnostics.push(Diagnostic::new(
                 "MORVA3013",
-                format!("unknown handler action '{}'", handler.text),
+                format!(
+                    "unknown handler action '{}'{}",
+                    handler.text,
+                    qualification_hint(executables.actions.keys().copied(), &handler.text)
+                ),
                 handler.span,
             ));
             continue;
@@ -745,7 +789,7 @@ fn check_dispatch(
 /// `given b.rows = [r1, r2]` names row instances of the list's element
 /// entity. Their fields are then given like run-argument fields. An instance
 /// keeps one entity type for the whole scenario and appears once per list.
-fn bind_list_rows<'a>(
+pub(crate) fn bind_list_rows<'a>(
     scenario: &'a Scenario,
     arguments: &mut HashMap<&'a str, &'a Entity>,
     types: &'a TypeIndex<'a>,
@@ -960,6 +1004,182 @@ fn check_enum(enumeration: &Enum, diagnostics: &mut Vec<Diagnostic>) {
     }
 }
 
+/// A lifecycle is a complete state machine over its enum: every member is
+/// reachable from an initial state, and exactly the final states have no way
+/// out. All findings are facts about the declared graph.
+fn check_lifecycle(
+    lifecycle: &Lifecycle,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let first = diagnostics.len();
+    let before = diagnostics.len();
+    check_type_name(&lifecycle.entity, index, diagnostics);
+    if diagnostics.len() != before {
+        return;
+    }
+    let field = match resolve_type(&lifecycle.entity, index) {
+        Some(ResolvedType::Entity(entity)) => entity
+            .fields
+            .iter()
+            .find(|field| field.name.text == lifecycle.field.text),
+        _ => None,
+    };
+    let Some(ResolvedType::Enum(enumeration)) =
+        field.and_then(|field| resolve_type(&field.type_name, index))
+    else {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2038",
+            format!(
+                "lifecycle '{}' must govern an enum field of an entity, but '{}.{}' is not one",
+                lifecycle.name.text, lifecycle.entity.text, lifecycle.field.text
+            ),
+            lifecycle.field.span,
+        ));
+        return;
+    };
+    let governing = index.lifecycles.get(&(
+        lifecycle.entity.text.as_str(),
+        lifecycle.field.text.as_str(),
+    ));
+    if let Some(other) = governing
+        && other.span != lifecycle.span
+    {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2039",
+            format!(
+                "'{}.{}' already has lifecycle '{}'",
+                lifecycle.entity.text, lifecycle.field.text, other.name.text
+            ),
+            lifecycle.name.span,
+        ));
+        return;
+    }
+
+    for state in lifecycle
+        .initial_states
+        .iter()
+        .chain(&lifecycle.final_states)
+        .chain(
+            lifecycle
+                .transitions
+                .iter()
+                .flat_map(|transition| [&transition.from, &transition.to]),
+        )
+    {
+        // `A -> B, C` stores the same `A` twice; report it once.
+        if !diagnostics[first..]
+            .iter()
+            .any(|diagnostic| diagnostic.span == state.span)
+        {
+            check_enum_member(state, enumeration, diagnostics);
+        }
+    }
+    for (kind, states) in [
+        ("initial", &lifecycle.initial_states),
+        ("final", &lifecycle.final_states),
+    ] {
+        let mut seen = HashSet::new();
+        for state in states {
+            if !seen.insert(state.text.as_str()) {
+                diagnostics.push(Diagnostic::new(
+                    "MORVA2039",
+                    format!("state '{}' is listed as {kind} twice", state.text),
+                    state.span,
+                ));
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    for transition in &lifecycle.transitions {
+        let (from, to) = (transition.from.text.as_str(), transition.to.text.as_str());
+        if from == to {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2039",
+                format!(
+                    "transition '{from} -> {to}' is redundant; keeping a state is always allowed"
+                ),
+                transition.to.span,
+            ));
+        } else if !seen.insert((from, to)) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2039",
+                format!("transition '{from} -> {to}' is declared twice"),
+                transition.to.span,
+            ));
+        }
+    }
+    if lifecycle.initial_states.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            "MORVA2040",
+            format!("lifecycle '{}' needs an initial state", lifecycle.name.text),
+            lifecycle.name.span,
+        ));
+    }
+    if diagnostics.len() != first {
+        diagnostics[first..].sort_by_key(|diagnostic| diagnostic.span.start);
+        return; // The graph is not trustworthy enough to analyze.
+    }
+
+    let mut reachable = lifecycle
+        .initial_states
+        .iter()
+        .map(|state| state.text.as_str())
+        .collect::<HashSet<_>>();
+    loop {
+        let known = reachable.len();
+        for transition in &lifecycle.transitions {
+            if reachable.contains(transition.from.text.as_str()) {
+                reachable.insert(&transition.to.text);
+            }
+        }
+        if reachable.len() == known {
+            break;
+        }
+    }
+    for member in &enumeration.members {
+        let state = member.text.as_str();
+        // Point at the lifecycle: the enum itself is fine.
+        let mention = lifecycle
+            .transitions
+            .iter()
+            .flat_map(|transition| [&transition.from, &transition.to])
+            .chain(&lifecycle.final_states)
+            .find(|name| name.text == state)
+            .map_or(lifecycle.name.span, |name| name.span);
+        if !reachable.contains(state) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2040",
+                format!(
+                    "state '{state}' cannot be reached from an initial state of lifecycle '{}'",
+                    lifecycle.name.text
+                ),
+                mention,
+            ));
+            continue;
+        }
+        let leaves = lifecycle
+            .transitions
+            .iter()
+            .find(|transition| transition.from.text == state);
+        let is_final = lifecycle.final_states.iter().any(|item| item.text == state);
+        match (is_final, leaves) {
+            (true, Some(transition)) => diagnostics.push(Diagnostic::new(
+                "MORVA2040",
+                format!("final state '{state}' has an outgoing transition"),
+                transition.from.span,
+            )),
+            (false, None) => diagnostics.push(Diagnostic::new(
+                "MORVA2040",
+                format!("state '{state}' has no outgoing transition and is not declared final"),
+                mention,
+            )),
+            _ => {}
+        }
+    }
+    diagnostics[first..].sort_by_key(|diagnostic| diagnostic.span.start);
+}
+
 fn check_entity(entity: &Entity, index: &TypeIndex<'_>, diagnostics: &mut Vec<Diagnostic>) {
     let mut fields = HashMap::new();
     for field in &entity.fields {
@@ -1089,6 +1309,94 @@ fn check_obvious_action_contradictions(
         diagnostics,
     );
     check_final_effect_contradictions(action, parameters, index, diagnostics);
+    check_lifecycle_effects(action, parameters, index, diagnostics);
+}
+
+/// Reports an effect whose final literal state no possible pre-state may move
+/// to. The possible pre-states are the enum members that `requires` and action
+/// `invariant` do not rule out for certain, so a finding means every run of
+/// the action is rejected.
+fn check_lifecycle_effects(
+    action: &Action,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &TypeIndex<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut last_writes: Vec<&Assignment> = Vec::new();
+    for clause in &action.clauses {
+        for expression in &clause.expressions {
+            if let ClauseExpression::Assignment(assignment) = expression {
+                last_writes.retain(|known| known.target.display() != assignment.target.display());
+                last_writes.push(assignment);
+            }
+        }
+    }
+    for write in last_writes {
+        let [root, field] = write.target.segments.as_slice() else {
+            continue;
+        };
+        let Some(parameter) = parameters.get(root.text.as_str()) else {
+            continue;
+        };
+        let Some(lifecycle) = index
+            .lifecycles
+            .get(&(parameter.type_name.text.as_str(), field.text.as_str()))
+        else {
+            continue;
+        };
+        let Some(ResolvedType::Enum(enumeration)) =
+            resolve_path_without_diagnostics(&write.target, parameters, index)
+        else {
+            continue;
+        };
+        let Some(LiteralFactValue::Enum {
+            declaration,
+            member,
+        }) = contextual_literal(&write.value, ResolvedType::Enum(enumeration), parameters)
+        else {
+            continue;
+        };
+        let possible = enumeration
+            .members
+            .iter()
+            .filter(|state| {
+                let facts = HashMap::from([(
+                    write.target.display(),
+                    PathConstraints {
+                        equal: Some(LiteralFactValue::Enum {
+                            declaration,
+                            member: state.text.clone(),
+                        }),
+                        not_equal: Vec::new(),
+                    },
+                )]);
+                !action
+                    .clauses
+                    .iter()
+                    .filter(|clause| {
+                        matches!(clause.kind, ClauseKind::Requires | ClauseKind::Invariant)
+                    })
+                    .flat_map(|clause| &clause.expressions)
+                    .any(|expression| {
+                        matches!(expression, ClauseExpression::Predicate(expression)
+                            if evaluate_formula(expression, &facts, parameters, index, &mut Vec::new())
+                                == Tri::False)
+                    })
+            })
+            .map(|state| state.text.as_str())
+            .collect::<Vec<_>>();
+        if !possible.is_empty() && !possible.iter().any(|from| lifecycle.allows(from, &member)) {
+            diagnostics.push(Diagnostic::new(
+                "MORVA2041",
+                format!(
+                    "lifecycle '{}' has no transition to '{member}' from {}",
+                    lifecycle.name.text,
+                    possible.join(", ")
+                ),
+                write.span,
+            ));
+        }
+    }
 }
 
 fn check_final_effect_contradictions(
@@ -1495,7 +1803,11 @@ fn check_type_name(name: &Name, index: &TypeIndex<'_>, diagnostics: &mut Vec<Dia
     match index.declarations.get(name.text.as_str()) {
         None => diagnostics.push(Diagnostic::new(
             "MORVA2007",
-            format!("unknown type '{}'", name.text),
+            format!(
+                "unknown type '{}'{}",
+                name.text,
+                qualification_hint(index.declarations.keys().copied(), &name.text)
+            ),
             name.span,
         )),
         Some(candidates) if candidates.len() > 1 => diagnostics.push(Diagnostic::new(
@@ -1540,6 +1852,10 @@ pub(crate) const BUILTIN_TYPE_NAMES: &[&str] =
 
 pub(crate) const BUILTIN_TYPE_ALIASES: &[(&str, &str)] =
     &[("Bool", "Boolean"), ("Id", "ID"), ("Int", "Integer")];
+
+pub(crate) fn is_builtin_type_name(name: &str) -> bool {
+    resolve_builtin(name).is_some()
+}
 
 fn resolve_builtin(name: &str) -> Option<BuiltinType> {
     match name {
@@ -1990,12 +2306,14 @@ fn resolve_operand<'a, 'b>(
     }
 }
 
-/// `sum(x in rows where p, x.field)` and `count(x in rows where p)`.
+/// `sum(x in rows where p, x.field)`, `count(x in rows where p)`,
+/// `forall(x in rows where p, q)` and `exists(x in rows where p)`.
 ///
 /// `rows` must be a `List<Entity>` path. Inside the aggregate `x` names one
 /// row; every `where` is a Boolean predicate. `sum` adds a numeric field of
 /// the row, so an empty list sums to zero of that field's type and mixed
-/// currencies are a type error, not a runtime surprise.
+/// currencies are a type error, not a runtime surprise. `forall` and `exists`
+/// are Boolean and never feed static contradiction facts.
 #[allow(clippy::too_many_arguments)]
 fn check_aggregate<'a>(
     function: AggregateFunction,
@@ -2048,6 +2366,12 @@ fn check_aggregate<'a>(
     }
     match function {
         AggregateFunction::Count => Some(ResolvedType::Builtin(BuiltinType::Integer)),
+        AggregateFunction::Exists => Some(ResolvedType::Builtin(BuiltinType::Boolean)),
+        AggregateFunction::ForAll => {
+            let predicate = value.expect("parser requires a predicate");
+            check_predicate(predicate, fields, &scope, index, diagnostics);
+            Some(ResolvedType::Builtin(BuiltinType::Boolean))
+        }
         AggregateFunction::Sum => {
             let value = value.expect("parser requires a summed value");
             let ExprKind::Path(path) = &value.kind else {
@@ -2595,12 +2919,28 @@ fn unknown_reference(name: &Name, diagnostics: &mut Vec<Diagnostic>) {
     ));
 }
 
+/// The type the checker gives an operand of an already checked document. None
+/// for a bare enum member and for comparisons and other predicates.
+pub(crate) fn operand_type<'a>(
+    expression: &Expr,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &'a TypeIndex<'a>,
+) -> Option<ResolvedType<'a>> {
+    match resolve_operand(expression, fields, parameters, index, &mut Vec::new()) {
+        Operand::Typed(resolved) => resolved,
+        Operand::Unbound(_) => None,
+    }
+}
+
 /// Projection support for the checked-semantics protocol: a read-only type
 /// index built with the checker's own collection rules.
 pub(crate) fn build_type_index(document: &Document) -> TypeIndex<'_> {
     let mut index = TypeIndex {
         declarations: HashMap::new(),
+        lifecycles: HashMap::new(),
     };
     collect_types(&document.declarations, &mut index);
+    collect_lifecycles(&document.declarations, &mut index.lifecycles);
     index
 }

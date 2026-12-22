@@ -64,7 +64,9 @@ grill / challenge / review（规划中）
 
 ### FR-02 强类型核心模型
 
-- 强类型建模 `system`、`entity`、`enum`、`action` 和 `scenario`。
+- 强类型建模 `system`、`module`、`entity`、`enum`、`lifecycle`、`action`、`dispatch` 和 `scenario`。
+- `module` 提供名称作用域、限定名与 `import`（DKS-1636）；`lifecycle` 约束一个 enum 字段的状态迁移（DKS-1637）。
+- 只读 `List<Entity>` 可用 `sum`、`count`、`forall`、`exists` 读取；量词只参与模拟（DKS-1639，2026-12-22 经 Sun 批准）。
 - `entity` 支持字段与 `invariant`。
 - `action` 支持参数以及 `requires`、`effects`、`ensures`、`invariant`。
 - `scenario` 支持 `given* → run → expect+`。
@@ -72,7 +74,7 @@ grill / challenge / review（规划中）
 
 ### FR-03 解析兼容边界
 
-- `module`、`service`、`event`、`flow`、`lifecycle`、`policy` 当前仅是兼容容器，不承诺内部语义。
+- `service`、`event`、`flow`、`policy` 当前仅是兼容容器，不承诺内部语义。
 - 每个兼容容器在显式分析和 CLI `check` 中产生 `MORVA5001` 非致命 warning；旧 error-only `check()` API 与 simulator 不把 warning 当失败。
 - action 中仅 `atomic`、`idempotent`、`timeout`、`retry`、`implementation_hint` 可作为白名单软项被接受；每个已解析源码项在显式分析和 CLI `check` 中产生一个 `MORVA5002`，指向 keyword，并说明该项未被语义验证或模拟执行。
 - 未知 action 项必须报错，不能静默吞掉拼写错误。
@@ -80,7 +82,8 @@ grill / challenge / review（规划中）
 ### FR-04 静态语义检查
 
 - 检查重复声明、字段、参数和枚举成员。
-- 检查未知类型、全局短类型歧义、内建类型冲突。
+- 检查未知类型、模块内短类型歧义、import 目标与冲突、内建类型冲突。
+- 检查 lifecycle 图的完整性，以及一定不合法的状态写入。
 - 检查字段路径、effect 写目标和上下文枚举成员。
 - 规范化 builtin 别名；要求谓词为 Boolean、比较操作数兼容、普通 effect 同型且复合 effect 仅用于 Integer。
 - Decimal 比较或赋值上下文可把非负 Integer 字面量作为精确常量；Integer 路径与 Decimal 路径不隐式转换。
@@ -103,6 +106,7 @@ grill / challenge / review（规划中）
 - `morva parse <file-or-directory>`：对通过当前语义检查的模型，输出强类型 AST 中已建模的声明内容；不回显被忽略的兼容文本。
 - `morva inspect <file-or-directory>`：输出稳定的语义摘要文本。
 - `morva simulate <file-or-directory> <scenario>`：执行一个已检查的最小场景。
+- `morva export <file>`：输出单个文件的 checked-semantics 协议 JSON（DKS-1638）。
 - `morva capabilities`：不读取任何模型文件，输出 core 权威能力清单的稳定文本。
 - 退出码固定为：成功 `0`，模型无效或模拟失败 `1`，用法/文件错误 `2`。
 
@@ -132,7 +136,7 @@ grill / challenge / review（规划中）
 
 ## 7. 明确非目标
 
-v0.1 不包含：形式化验证、完整表达式类型系统、模块作用域、包管理、宏、格式化器、LSP、Tree-sitter、持久化、网络、并发、时间语义、事件运行时、flow/lifecycle 模拟、多 action 调用链、通用脚本运行时或生产代码生成。
+v0.1 不包含：形式化验证、完整表达式类型系统、包管理、宏、格式化器、LSP、Tree-sitter、持久化、网络、并发、时间语义、事件运行时、flow 模拟、多 action 调用链、通用脚本运行时或生产代码生成。
 
 这些项目只能在真实用例、独立规格和验收标准齐备后进入实现。
 

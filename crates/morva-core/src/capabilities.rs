@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 6;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -94,7 +94,7 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Critical,
         ),
         item(
-            "List<Entity> fields read through sum and count with where filters",
+            "List<Entity> fields read through sum, count, forall and exists with where filters",
             SupportLevel::Executable,
             Criticality::Critical,
         ),
@@ -119,6 +119,16 @@ fn construct_support() -> Vec<ConstructSupport> {
             Criticality::Advisory,
         ),
     ];
+    items.push(item(
+        "module scopes with qualified names and import",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
+    items.push(item(
+        "lifecycle state machine over an enum field (graph checked, transitions enforced per step)",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
     items.push(item(
         "scalar run arguments (constants for Integer, Decimal, Money, Boolean, enum, Date, String, ID parameters)",
         SupportLevel::Executable,
@@ -172,6 +182,7 @@ pub fn capabilities() -> CapabilityInventory {
             "grouped arithmetic",
             "built-in function call",
             "aggregate over a list (sum, count, where)",
+            "quantifier over a list (forall, exists, where; simulated, never statically solved)",
             "list of instances (scenario given only)",
         ],
         comparison_operators: BinaryOperator::ALL.map(BinaryOperator::as_str).to_vec(),
@@ -217,12 +228,10 @@ pub fn capabilities() -> CapabilityInventory {
             "Decimal-valued division (div_* and prorate_* return Integer or Money)",
             "collections other than List<Entity>; list writes in effects; grouping keys as values",
             "optional fields",
-            "quantifiers",
+            "quantifiers over anything but one List<Entity> field",
             "time-of-day and duration types (instants are Integer epoch seconds)",
             "idempotency entry expiry and remembered failures",
-            "checked-semantics protocol projection of dispatch and multi-run scenarios",
-            "module scoping and qualified names",
-            "state machine semantics for lifecycle",
+            "checked-semantics protocol projection of multi-file projects",
         ],
     }
 }

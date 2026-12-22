@@ -47,7 +47,7 @@ expect b.x == 2
 ";
 
 const ADVISORY_ONLY: &str = "system Finance {
-module Ledger {
+service Ledger {
 entity Batch {
 x: Integer
 }

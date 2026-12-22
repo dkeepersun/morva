@@ -68,6 +68,8 @@ pub enum Declaration {
     Scenario(Scenario),
     Dispatch(Dispatch),
     Container(Container),
+    Module(Module),
+    Lifecycle(Lifecycle),
 }
 
 impl Declaration {
@@ -80,6 +82,8 @@ impl Declaration {
             Self::Scenario(_) => "scenario",
             Self::Dispatch(_) => "dispatch",
             Self::Container(item) => &item.kind,
+            Self::Module(_) => "module",
+            Self::Lifecycle(_) => "lifecycle",
         }
     }
 
@@ -92,6 +96,8 @@ impl Declaration {
             Self::Scenario(item) => &item.name,
             Self::Dispatch(item) => &item.name,
             Self::Container(item) => &item.name,
+            Self::Module(item) => &item.name,
+            Self::Lifecycle(item) => &item.name,
         }
     }
 
@@ -104,6 +110,8 @@ impl Declaration {
             Self::Scenario(item) => item.span,
             Self::Dispatch(item) => item.span,
             Self::Container(item) => item.span,
+            Self::Module(item) => item.span,
+            Self::Lifecycle(item) => item.span,
         }
     }
 
@@ -111,11 +119,13 @@ impl Declaration {
         match self {
             Self::System(item) => &item.declarations,
             Self::Container(item) => &item.declarations,
+            Self::Module(item) => &item.declarations,
             Self::Entity(_)
             | Self::Enum(_)
             | Self::Action(_)
             | Self::Scenario(_)
-            | Self::Dispatch(_) => &[],
+            | Self::Dispatch(_)
+            | Self::Lifecycle(_) => &[],
         }
     }
 }
@@ -130,6 +140,8 @@ impl RebaseSpans for Declaration {
             Self::Scenario(item) => item.rebase_spans(base),
             Self::Dispatch(item) => item.rebase_spans(base),
             Self::Container(item) => item.rebase_spans(base),
+            Self::Module(item) => item.rebase_spans(base),
+            Self::Lifecycle(item) => item.rebase_spans(base),
         }
     }
 }
@@ -167,6 +179,113 @@ pub struct Container {
 }
 
 rebase_named_declarations!(Container);
+
+/// A name scope (DKS-1636). Names declared inside are visible unqualified in
+/// the module and its nested modules, and as `Module.Name` everywhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    pub name: Name,
+    pub imports: Vec<Import>,
+    pub declarations: Vec<Declaration>,
+    pub span: Span,
+}
+
+impl RebaseSpans for Module {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.name.rebase_spans(base)?;
+        self.span.rebase_spans(base)?;
+        for import in &mut self.imports {
+            import.rebase_spans(base)?;
+        }
+        for declaration in &mut self.declarations {
+            declaration.rebase_spans(base)?;
+        }
+        Some(())
+    }
+}
+
+/// `import Other.Name` or `import Other.Name as Alias`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    /// The dotted name from the system root.
+    pub target: Name,
+    pub alias: Option<Name>,
+    /// The last segment of `target`, used when there is no alias.
+    pub last_segment: Name,
+    pub span: Span,
+}
+
+impl Import {
+    /// The name the import binds in its module.
+    pub fn local_name(&self) -> &Name {
+        self.alias.as_ref().unwrap_or(&self.last_segment)
+    }
+}
+
+impl RebaseSpans for Import {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.target.rebase_spans(base)?;
+        if let Some(alias) = &mut self.alias {
+            alias.rebase_spans(base)?;
+        }
+        self.last_segment.rebase_spans(base)?;
+        self.span.rebase_spans(base)
+    }
+}
+
+/// The legal state changes of one enum field (DKS-1637):
+/// `lifecycle Flow for Entity.field { initial A; final C; A -> B, C }`.
+///
+/// A step may leave the field unchanged or move it along one declared
+/// transition, comparing the state before and after the whole action. A field
+/// that had no value may only start in an initial state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub name: Name,
+    pub entity: Name,
+    pub field: Name,
+    pub initial_states: Vec<Name>,
+    pub final_states: Vec<Name>,
+    pub transitions: Vec<Transition>,
+    pub span: Span,
+}
+
+impl Lifecycle {
+    pub fn allows(&self, from: &str, to: &str) -> bool {
+        from == to
+            || self
+                .transitions
+                .iter()
+                .any(|item| item.from.text == from && item.to.text == to)
+    }
+
+    pub fn is_initial(&self, state: &str) -> bool {
+        self.initial_states.iter().any(|item| item.text == state)
+    }
+}
+
+/// One `from -> to` pair. `A -> B, C` yields two transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transition {
+    pub from: Name,
+    pub to: Name,
+}
+
+impl RebaseSpans for Lifecycle {
+    fn rebase_spans(&mut self, base: usize) -> Option<()> {
+        self.name.rebase_spans(base)?;
+        self.entity.rebase_spans(base)?;
+        self.field.rebase_spans(base)?;
+        for state in self.initial_states.iter_mut().chain(&mut self.final_states) {
+            state.rebase_spans(base)?;
+        }
+        for transition in &mut self.transitions {
+            transition.from.rebase_spans(base)?;
+            transition.to.rebase_spans(base)?;
+        }
+        self.span.rebase_spans(base)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entity {
@@ -695,6 +814,10 @@ pub enum ExprKind {
     /// `count(x in source where p)` over a `List<Entity>` field (DKS-1190).
     /// Every `where` must hold for a row to count. The summed value is a
     /// numeric field of the row.
+    ///
+    /// `forall(x in source where p, q)` and `exists(x in source where p)`
+    /// are the Boolean members of the same family (DKS-1639): `value` holds
+    /// the predicate `q` of a `forall`.
     Aggregate {
         function: AggregateFunction,
         binder: Name,
@@ -711,6 +834,8 @@ pub enum ExprKind {
 pub enum AggregateFunction {
     Sum,
     Count,
+    ForAll,
+    Exists,
 }
 
 impl AggregateFunction {
@@ -718,6 +843,8 @@ impl AggregateFunction {
         match self {
             Self::Sum => "sum",
             Self::Count => "count",
+            Self::ForAll => "forall",
+            Self::Exists => "exists",
         }
     }
 
@@ -725,6 +852,8 @@ impl AggregateFunction {
         match name {
             "sum" => Some(Self::Sum),
             "count" => Some(Self::Count),
+            "forall" => Some(Self::ForAll),
+            "exists" => Some(Self::Exists),
             _ => None,
         }
     }
