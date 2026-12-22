@@ -52,6 +52,7 @@ variable divisors are simulated exactly but never enter static solving; `MORVA50
 
 - [x] DKS-1642 range and linear conflicts in `check`
 - [x] DKS-1643 one-step proofs with `morva prove`, piloted on the wallet debit
+- [x] DKS-1710 proofs over any number of steps with `morva prove --any-steps`
 
 ## After the core is stable
 
@@ -63,7 +64,7 @@ variable divisors are simulated exactly but never enter static solving; `MORVA50
 - Mermaid/graph export
 - Flow simulation, if concrete examples justify it
 
-These are directions, not commitments. Proofs over several steps or concurrent runs and implementation code generation remain outside scope; L3 beyond read-only lists stays frozen pending real-model evidence.
+These are directions, not commitments. Proofs over concurrent runs and implementation code generation remain outside scope; L3 beyond read-only lists stays frozen pending real-model evidence.
 
 ## Repository quality gate
 

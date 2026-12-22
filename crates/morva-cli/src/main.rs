@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use morva_core::json::Json;
 use morva_core::protocol::{ProtocolBuildError, ResultStatus, checked_semantics_single_file};
 use morva_core::{
-    Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
-    Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Obligation,
-    ObligationKind, Project, ProjectDiagnostic, ProjectFinding, RunArgument, Scenario,
-    ScenarioItem, SimulationReport, Span, Verdict, analyze, check, parse, prove,
+    Action, AnalysisFinding, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
+    Entity, Enum, Notice, NoticeKind, Obligation, ObligationKind, Project, ProjectDiagnostic,
+    ProjectFinding, ProofScope, RunArgument, Scenario, ScenarioItem, SimulationReport, Span,
+    StateChange, TraceArgument, Verdict, analyze, check, parse, prove, prove_any_steps,
     simulate_with_mode,
 };
 use morva_machine::{MachineModel, NamedSource};
@@ -49,6 +49,15 @@ fn main() -> ExitCode {
         help();
         return ExitCode::from(2);
     }
+    let scope = extract_scope(&mut args);
+    if scope == ProofScope::AnySteps && args.first().map(String::as_str) != Some("prove") {
+        if format == OutputFormat::Json {
+            let command = args.first().map(String::as_str).unwrap_or("");
+            return machine_error(command, "usage", "--any-steps only applies to prove");
+        }
+        help();
+        return ExitCode::from(2);
+    }
     match (args.as_slice(), format) {
         ([command], OutputFormat::Human)
             if command == "help" || command == "--help" || command == "-h" =>
@@ -71,8 +80,8 @@ fn main() -> ExitCode {
         ([command, path, action @ ..], _) if command == "prove" && action.len() <= 1 => {
             let action = action.first().map(String::as_str);
             match format {
-                OutputFormat::Human => run_prove(path, action),
-                OutputFormat::Json => run_prove_json(path, action),
+                OutputFormat::Human => run_prove(path, action, scope),
+                OutputFormat::Json => run_prove_json(path, action, scope),
             }
         }
         ([command, path], OutputFormat::Json) if command == "check" => run_check_json(path, mode),
@@ -118,6 +127,18 @@ fn extract_mode(args: &mut Vec<String>) -> CheckMode {
         CheckMode::Compatible
     } else {
         CheckMode::Strict
+    }
+}
+
+/// Removes every `--any-steps` flag, which makes `prove` start from the states
+/// that any sequence of runs reaches from an initial state.
+fn extract_scope(args: &mut Vec<String>) -> ProofScope {
+    let before = args.len();
+    args.retain(|argument| argument != "--any-steps");
+    if args.len() == before {
+        ProofScope::OneStep
+    } else {
+        ProofScope::AnySteps
     }
 }
 
@@ -326,36 +347,51 @@ fn machine_report_exit(command: &str, outcome: morva_machine::SimulateOutcome) -
     }
 }
 
-fn run_prove_json(path: &str, action: Option<&str>) -> ExitCode {
+fn run_prove_json(path: &str, action: Option<&str>, scope: ProofScope) -> ExitCode {
     let model = match load_checked_model(path) {
         Ok(model) => model,
         Err(failure) => return load_failure_machine("prove", failure),
     };
     let names = model_names(&model);
-    let outcome = morva_machine::prove_report(&machine_model(&model, &names), action);
+    let outcome = morva_machine::prove_report(&machine_model(&model, &names), action, scope);
     machine_report_exit("prove", outcome)
 }
 
 /// Exits 0 only when every obligation is proved.
-fn run_prove(path: &str, action: Option<&str>) -> ExitCode {
+fn run_prove(path: &str, action: Option<&str>, scope: ProofScope) -> ExitCode {
     let model = match load_checked_model(path) {
         Ok(model) => model,
         Err(failure) => return failure.exit_human(),
     };
-    let report = match prove(model.document(), action) {
+    let result = match scope {
+        ProofScope::OneStep => prove(model.document(), action),
+        ProofScope::AnySteps => prove_any_steps(model.document(), action),
+    };
+    let report = match result {
         Ok(report) => report,
         Err(diagnostic) => {
             model.render_virtual_diagnostics(&[diagnostic]);
             return ExitCode::FAILURE;
         }
     };
+    if !report.facts.is_empty() {
+        println!("facts that hold in every reachable state:");
+        for fact in &report.facts {
+            if fact.when.is_empty() {
+                println!("  {}: {}", fact.entity, fact.holds);
+            } else {
+                let when = fact.when.join(" or ");
+                println!("  {}: when {when}: {}", fact.entity, fact.holds);
+            }
+        }
+    }
     for item in &report.actions {
         println!("action: {}", item.action);
         if item.obligations.is_empty() {
             println!("  nothing to prove");
         }
         for obligation in &item.obligations {
-            print_obligation(&model, obligation);
+            print_obligation(&model, obligation, scope);
         }
     }
     println!(
@@ -372,7 +408,7 @@ fn run_prove(path: &str, action: Option<&str>) -> ExitCode {
     }
 }
 
-fn print_obligation(model: &LoadedModel, obligation: &Obligation) {
+fn print_obligation(model: &LoadedModel, obligation: &Obligation, scope: ProofScope) {
     let (path, source, span) = model.local_source(obligation.span);
     let (line, column, _) = location(source, span.start);
     let rule = match &obligation.kind {
@@ -390,7 +426,13 @@ fn print_obligation(model: &LoadedModel, obligation: &Obligation) {
     );
     match &obligation.verdict {
         Verdict::Proved => {}
-        Verdict::Unreachable => println!("    no valid state passes requires"),
+        Verdict::Unreachable => println!(
+            "    no {} state passes requires",
+            match scope {
+                ProofScope::OneStep => "valid",
+                ProofScope::AnySteps => "reachable",
+            }
+        ),
         Verdict::Unknown { reasons } => {
             for reason in reasons {
                 println!("    {reason}");
@@ -401,15 +443,38 @@ fn print_obligation(model: &LoadedModel, obligation: &Obligation) {
             for (path, value) in &found.state {
                 println!("      {path}: {value}");
             }
-            println!("    changes:");
-            for change in &found.changes {
-                let before = change
-                    .before
-                    .as_ref()
-                    .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
-                println!("      {}: {before} -> {}", change.path, change.after);
+            if found.steps.is_empty() {
+                println!("    changes:");
+                print_changes(&found.changes);
+            }
+            for (position, step) in found.steps.iter().enumerate() {
+                let arguments: Vec<_> = step
+                    .arguments
+                    .iter()
+                    .map(|(name, argument)| match argument {
+                        TraceArgument::Instance(instance) => format!("{name}: {instance}"),
+                        TraceArgument::Value(value) => format!("{name}: {value}"),
+                    })
+                    .collect();
+                println!(
+                    "    step {}: {}({})",
+                    position + 1,
+                    step.action,
+                    arguments.join(", ")
+                );
+                print_changes(&step.changes);
             }
         }
+    }
+}
+
+fn print_changes(changes: &[StateChange]) {
+    for change in changes {
+        let before = change
+            .before
+            .as_ref()
+            .map_or_else(|| "<unset>".to_owned(), ToString::to_string);
+        println!("      {}: {before} -> {}", change.path, change.after);
     }
 }
 
@@ -1245,13 +1310,13 @@ fn print_scenario(scenario: &Scenario, depth: usize) {
                     .iter()
                     .map(|item| match item {
                         RunArgument::Instance(name) => name.text.clone(),
-                        RunArgument::Value(value) => format_expr(value),
+                        RunArgument::Value(value) => value.to_string(),
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
             ScenarioItem::Expect(expression) => {
-                println!("{indent}  expect {}", format_expr(expression));
+                println!("{indent}  expect {expression}");
             }
         }
     }
@@ -1275,7 +1340,7 @@ fn print_entity(entity: &Entity, depth: usize) {
         );
     }
     for invariant in &entity.invariants {
-        println!("{indent}  invariant {}", format_expr(invariant));
+        println!("{indent}  invariant {invariant}");
     }
 }
 
@@ -1301,126 +1366,15 @@ fn print_action(action: &Action, depth: usize) {
 
 fn format_clause_expression(expression: &ClauseExpression) -> String {
     match expression {
-        ClauseExpression::Predicate(expression) => format_expr(expression),
+        ClauseExpression::Predicate(expression) => expression.to_string(),
         ClauseExpression::Assignment(assignment) => {
             format!(
                 "{} {} {}",
                 assignment.target.display(),
                 assignment.operator.as_str(),
-                format_expr(&assignment.value)
+                assignment.value
             )
         }
-    }
-}
-
-fn format_expr(expression: &Expr) -> String {
-    match &expression.kind {
-        ExprKind::Integer(value) => value.to_string(),
-        ExprKind::Boolean(value) => value.to_string(),
-        ExprKind::Path(path) => path.display(),
-        ExprKind::Binary {
-            left,
-            operator,
-            right,
-        } => {
-            format!(
-                "{} {} {}",
-                format_expr(left),
-                operator.as_str(),
-                format_expr(right)
-            )
-        }
-        ExprKind::Not(operand) => {
-            if matches!(operand.kind, ExprKind::Binary { .. } | ExprKind::Or { .. }) {
-                format!("!({})", format_expr(operand))
-            } else {
-                format!("!{}", format_expr(operand))
-            }
-        }
-        ExprKind::Or { left, right } => {
-            format!("{} || {}", format_expr(left), format_expr(right))
-        }
-        ExprKind::Decimal(literal) => literal.to_string(),
-        ExprKind::String(text) => format!("{text:?}"),
-        ExprKind::Negate(operand) => {
-            if matches!(operand.kind, ExprKind::Arithmetic { .. }) {
-                format!("-({})", format_expr(operand))
-            } else {
-                format!("-{}", format_expr(operand))
-            }
-        }
-        ExprKind::Arithmetic {
-            left,
-            operator,
-            right,
-        } => {
-            let additive = |expression: &Expr| {
-                matches!(
-                    expression.kind,
-                    ExprKind::Arithmetic {
-                        operator: ArithmeticOperator::Add | ArithmeticOperator::Subtract,
-                        ..
-                    }
-                )
-            };
-            let wrap = |expression: &Expr, needed: bool| {
-                if needed {
-                    format!("({})", format_expr(expression))
-                } else {
-                    format_expr(expression)
-                }
-            };
-            let multiply = *operator == ArithmeticOperator::Multiply;
-            let left_text = wrap(left, multiply && additive(left));
-            let right_text = wrap(
-                right,
-                (multiply || *operator == ArithmeticOperator::Subtract) && additive(right)
-                    || multiply && matches!(right.kind, ExprKind::Arithmetic { .. }),
-            );
-            format!("{left_text} {} {right_text}", operator.as_str())
-        }
-        ExprKind::Call {
-            function,
-            arguments,
-        } => format!(
-            "{}({})",
-            function.text,
-            arguments
-                .iter()
-                .map(format_expr)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        ExprKind::Aggregate {
-            function,
-            binder,
-            source,
-            filters,
-            value,
-        } => {
-            let mut text = format!(
-                "{}({} in {}",
-                function.as_str(),
-                binder.text,
-                source.display()
-            );
-            for filter in filters {
-                text.push_str(&format!(" where {}", format_expr(filter)));
-            }
-            if let Some(value) = value {
-                text.push_str(&format!(", {}", format_expr(value)));
-            }
-            text.push(')');
-            text
-        }
-        ExprKind::List(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|item| item.text.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
     }
 }
 
@@ -1761,6 +1715,6 @@ fn print_capabilities() {
 
 fn help() {
     println!(
-        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva prove [--format json] <file-or-directory> [action]\n  morva export <file>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
+        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva prove [--any-steps] [--format json] <file-or-directory> [action]\n  morva export <file>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute.\n\n--any-steps proves each rule for every state that any sequence of runs reaches\nfrom an initial state, instead of one run from any valid state."
     );
 }

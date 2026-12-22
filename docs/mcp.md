@@ -28,6 +28,8 @@ source bundle；不存在写盘、patch、commit 或自动批准工具，所有�
   `false`），语义与 CLI `--strict` 相同：未执行的关键声明在 check 中变为
   `severity: error`、`reason: critical_declaration_not_executed`，在 simulate 中
   返回 `MORVA4004`。其他工具或非布尔值返回 `-32602`。
+  `morva_prove` 另接受可选布尔参数 `any_steps`（默认 `false`），语义与 CLI
+  `--any-steps` 相同。
 
 ## Source bundle 契约
 

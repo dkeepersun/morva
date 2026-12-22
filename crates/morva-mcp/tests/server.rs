@@ -183,7 +183,7 @@ fn the_capability_resource_serves_the_core_inventory_deterministically() {
     assert!(text.contains("\"declarations\": [\n      \"system\","));
     assert!(text.contains("\"soft_behaviors\": [\n      \"atomic\","));
     assert!(text.contains("\"unsupported\": ["));
-    assert!(text.contains("\"version\": 8"));
+    assert!(text.contains("\"version\": 9"));
 }
 
 fn payload_of_resource(line: &str) -> String {
@@ -448,4 +448,29 @@ fn morva_prove_returns_verdicts_and_a_counterexample() {
     assert!(payload.contains("\"success\": false"));
     assert!(payload.contains("\"verdict\": \"counterexample\""));
     assert!(payload.contains("\"verdict\": \"proved\""));
+}
+
+#[test]
+fn morva_prove_covers_any_steps_on_request() {
+    let source = include_str!("../../../examples/payout-steps.morva");
+    let call = |id, tool, flag: &str| {
+        tool_call(id, tool, &[("m.morva", source)], None).replace(
+            "\"sources\":",
+            &format!("\"any_steps\":{flag},\"sources\":"),
+        )
+    };
+    let (lines, _) = session(&[
+        INITIALIZE,
+        &call(2, "morva_prove", "true"),
+        &call(3, "morva_prove", "false"),
+        &call(4, "morva_prove", "1"),
+        &call(5, "morva_check", "true"),
+    ]);
+    let any = payload_of(&lines[1]);
+    assert!(any.contains("\"success\": true"), "{any}");
+    assert!(any.contains("\"scope\": \"any_steps\""));
+    let one = payload_of(&lines[2]);
+    assert!(one.contains("\"success\": false"), "{one}");
+    assert!(lines[3].contains("-32602"), "{}", lines[3]);
+    assert!(lines[4].contains("-32602"), "{}", lines[4]);
 }

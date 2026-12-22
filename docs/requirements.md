@@ -91,6 +91,7 @@ grill / challenge / review（规划中）
 - `requires + action invariant` 属于前态，`action invariant + ensures` 属于后态；effects 按源码顺序摘要，只有最后已知的直接字面量 `=` 可用于检查后置约束。
 - 检查 scenario 顺序、action 选择、参数数量、实参唯一性与可模拟类型。
 - `morva prove` 对单次执行的 action 证明或推翻 invariant、`ensures` 与 lifecycle；反例必须经模拟器求值确认，无法判断时必须报告未知（DKS-1643，2026-12-22 人工批准）。
+- `morva prove --any-steps` 从初始状态出发，对任意多步后的每一次执行证明或推翻同一批规则；反例必须是经模拟器逐步重放的完整步骤（DKS-1710，2026-12-22 按 Sun 的自动续批要求实施）。
 - `check` 不得被描述为形式化证明或完整静态类型系统；`prove` 的结论只能按 [proofs.md](proofs.md) 第 2 节的范围表述。
 
 ### FR-05 诊断
@@ -158,6 +159,7 @@ v0.1 不包含：形式化验证、完整表达式类型系统、包管理、宏
 
 - 2026-12-18 Sun 批准第一梯队改进：`opaque` 逃生舱（DKS-1309）、String 字面量（DKS-1310）、标量 run 参数（DKS-1311）。
 - 2026-12-18 Sun 批准修订非线性红线（DKS-1312）：变量 × 变量与变量除数只模拟、永不进入静态求解，以 `MORVA5004` 报告；见 [语言演进决策](language-evolution-policy.md) 第 4.2 节。
+- 2026-12-22 新增 `morva prove --any-steps`（DKS-1710）：Sun 当天要求“自动继续下一批任务”，本项由协调线程从能力差距清单中选定，Sun 没有单独逐条批准。不加该选项时，结论与退出码不变；JSON 只增加字段（`scope`、`facts`、`steps`）。
 
 ## 9. v0.1 完成定义
 

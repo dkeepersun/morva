@@ -12,7 +12,7 @@ use std::io::{BufRead, Write};
 
 use json_parse::ParsedJson;
 use morva_core::json::Json;
-use morva_core::{CheckMode, Project};
+use morva_core::{CheckMode, Project, ProofScope};
 use morva_machine::{MachineModel, NamedSource, SimulateOutcome};
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -368,6 +368,22 @@ critical_declaration_not_executed instead of a warning.",
         ));
         required.push(Json::string("scenario"));
     }
+    if name == "morva_prove" {
+        properties.push((
+            "any_steps",
+            Json::Object(vec![
+                ("type", Json::string("boolean")),
+                (
+                    "description",
+                    Json::string(
+                        "Optional, default false. When true, prove each rule for every state that \
+any sequence of runs reaches from an initial state (invariants hold, lifecycle fields in an \
+initial state) instead of one run from any valid state. Counterexamples are then whole runs.",
+                    ),
+                ),
+            ]),
+        ));
+    }
     Json::Object(vec![
         ("name", Json::string(name)),
         ("description", Json::string(description)),
@@ -421,8 +437,8 @@ return the seven-phase report payload. State exists only in request-private memo
                     "morva_prove",
                     "Read-only: for every action of an in-memory Morva source bundle, try to prove \
 that one run from any valid state keeps the invariants, ensures, and lifecycles. Each rule is \
-proved, refuted by a replayed counterexample, unknown with reasons, or unreachable. Covers single \
-steps only.",
+proved, refuted by a replayed counterexample, unknown with reasons, or unreachable. With \
+any_steps, covers every sequence of runs from an initial state. Never covers concurrency.",
                     false,
                     false,
                 ),
@@ -541,6 +557,18 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
             );
         }
     };
+    let scope = match arguments.and_then(|arguments| arguments.get("any_steps")) {
+        None => ProofScope::OneStep,
+        Some(ParsedJson::Bool(false)) if command == "prove" => ProofScope::OneStep,
+        Some(ParsedJson::Bool(true)) if command == "prove" => ProofScope::AnySteps,
+        Some(_) => {
+            return error_response(
+                id,
+                -32602,
+                "'any_steps' must be a boolean and only applies to morva_prove",
+            );
+        }
+    };
     let scenario = if command == "simulate" {
         let scenario = arguments
             .and_then(|arguments| arguments.get("scenario"))
@@ -613,7 +641,7 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         "simulate" | "prove" => {
             let outcome = match &scenario {
                 Some(scenario) => morva_machine::simulate_report_with_mode(&model, scenario, mode),
-                None => morva_machine::prove_report(&model, None),
+                None => morva_machine::prove_report(&model, None, scope),
             };
             match outcome {
                 SimulateOutcome::Selection(item) => {

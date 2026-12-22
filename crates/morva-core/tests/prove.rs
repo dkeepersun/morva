@@ -1,6 +1,8 @@
-//! One-step proofs (DKS-1643).
+//! One-step proofs (DKS-1643) and proofs over any number of steps (DKS-1710).
 
-use morva_core::{ObligationKind, ProofReport, Value, Verdict, parse, prove};
+use morva_core::{
+    ObligationKind, ProofReport, TraceArgument, Value, Verdict, parse, prove, prove_any_steps,
+};
 
 const WALLET: &str = include_str!("../../../examples/wallet-debit.morva");
 
@@ -161,4 +163,121 @@ fn an_action_is_selected_by_qualified_or_unique_short_name() {
     for name in ["Act", "Missing"] {
         assert_eq!(prove(&document, Some(name)).unwrap_err().code, "MORVA4006");
     }
+}
+
+const PAYOUT: &str = include_str!("../../../examples/payout-steps.morva");
+
+fn any_steps(source: &str) -> ProofReport {
+    let document = parse(source).expect("parses");
+    prove_any_steps(&document, None).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// One entity with a lifecycle A -> B -> C and the given actions.
+fn staged(entity: &str, actions: &str) -> String {
+    format!(
+        "system Test {{\n  enum S {{\n    A\n    B\n    C\n  }}\n  entity Item {{\n    s: S\n    x: Integer\n    key: String\n{entity}\n  }}\n  lifecycle L for Item.s {{\n    initial A\n    final C\n    A -> B\n    B -> C\n  }}\n{actions}\n}}\n"
+    )
+}
+
+#[test]
+fn a_check_made_in_an_earlier_step_proves_later_ones() {
+    assert_eq!(report(PAYOUT).count("counterexample"), 2);
+    let report = any_steps(PAYOUT);
+    assert!(report.succeeded(), "{report:?}");
+    assert_eq!(report.facts.len(), 1);
+    assert_eq!(report.facts[0].entity, "Payout");
+    assert_eq!(report.facts[0].holds, "amount > 0");
+    assert_eq!(
+        report.facts[0].when,
+        ["state == Submitted", "state == Paid", "state == Failed"]
+    );
+}
+
+#[test]
+fn a_missing_check_yields_a_whole_run_from_an_initial_state() {
+    let report = any_steps(&PAYOUT.replace("requires amount > 0", ""));
+    let fail = report.actions.iter().find(|item| item.action == "Fail");
+    let Verdict::Counterexample(found) = &fail.unwrap().obligations[1].verdict else {
+        panic!("{report:?}");
+    };
+    let actions: Vec<_> = found
+        .steps
+        .iter()
+        .map(|step| step.action.as_str())
+        .collect();
+    assert_eq!(actions, ["Submit", "Fail"]);
+    assert_eq!(found.state["payout1.state"].to_string(), "Draft");
+    let TraceArgument::Value(Value::Money { minor, .. }) = &found.steps[0].arguments[2].1 else {
+        panic!("{found:?}");
+    };
+    assert!(*minor <= 0);
+    assert_eq!(found.changes, found.steps[1].changes);
+}
+
+#[test]
+fn an_action_no_run_can_reach_is_unreachable() {
+    let report = any_steps(&staged(
+        "",
+        "action Finish(i: Item) {\n requires i.s == B\n effects i.s = C\n }",
+    ));
+    assert_eq!(report.count("unreachable"), 1);
+    assert!(!report.succeeded());
+}
+
+#[test]
+fn an_opaque_action_leaves_nothing_known_about_its_entities() {
+    let actions = |rule: &str| {
+        staged(
+            "",
+            &format!(
+                "action Start(i: Item) {{\n requires i.s == A\n requires i.x > 0\n effects i.s = B\n }}\n action Finish(i: Item) {{\n requires i.s == B\n effects i.s = C\n ensures i.x > 0\n }}\n action Adjust(i: Item) {{\n requires i.s == A\n {rule}\n }}"
+            ),
+        )
+    };
+    assert!(any_steps(&actions("effects i.x = 0")).succeeded());
+    let report = any_steps(&actions("opaque \"external adjustment\""));
+    assert!(report.facts.is_empty());
+    let Verdict::Unknown { reasons } = &report.actions[1].obligations[1].verdict else {
+        panic!("{report:?}");
+    };
+    assert!(reasons[0].contains("opaque"), "{reasons:?}");
+}
+
+#[test]
+fn a_run_that_an_idempotency_key_blocks_is_not_a_counterexample() {
+    // The second run on one instance would break the rule, but it replays.
+    let actions = |key: &str| {
+        staged(
+            "invariant x <= 1",
+            &format!(
+                "action Open(i: Item) {{\n requires i.s == A\n effects i.s = B\n effects i.x = 0\n }}\n action Count(i: Item) {{\n {key}\n requires i.s == B\n effects i.x += 1\n }}"
+            ),
+        )
+    };
+    let count = |source: &str| any_steps(source).actions[1].obligations[0].verdict.as_str();
+    assert_eq!(count(&actions("")), "counterexample");
+    assert_eq!(count(&actions("idempotency key i.key")), "unknown");
+}
+
+#[test]
+fn non_linear_values_stay_unknown_over_any_number_of_steps() {
+    let report = any_steps(&staged(
+        "",
+        "action Start(i: Item, n: Integer) {\n requires i.s == A\n effects i.x = n * n\n effects i.s = B\n }\n action Finish(i: Item) {\n requires i.s == B\n effects i.s = C\n ensures i.x >= 0\n }",
+    ));
+    assert_eq!(report.actions[1].obligations[1].verdict.as_str(), "unknown");
+    // Finish checks it, so it is known in C, but never in B.
+    assert!(report.facts.iter().all(|fact| {
+        !fact.holds.contains('x') || !fact.when.iter().any(|when| when == "s == B")
+    }));
+}
+
+#[test]
+fn any_steps_selects_an_action_but_considers_all_of_them() {
+    let document = parse(PAYOUT).unwrap();
+    let report = prove_any_steps(&document, Some("Settle")).unwrap();
+    assert_eq!(report.actions.len(), 1);
+    assert!(report.succeeded());
+    let error = prove_any_steps(&document, Some("Missing")).unwrap_err();
+    assert_eq!(error.code, "MORVA4006");
 }

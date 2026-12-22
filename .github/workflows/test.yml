@@ -86,6 +86,7 @@ jobs:
           cargo run --locked -p morva-cli -- inspect examples/order.morva
           cargo run --locked -p morva-cli -- simulate examples/order.morva NormalConfirmation
           cargo run --locked -p morva-cli -- prove examples/wallet-debit.morva
+          cargo run --locked -p morva-cli -- prove --any-steps examples/payout-steps.morva
           cargo run --locked -p morva-cli -- check examples/order-project
           cargo run --locked -p morva-cli -- parse examples/order-project
           cargo run --locked -p morva-cli -- inspect examples/order-project

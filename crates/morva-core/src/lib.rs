@@ -11,6 +11,7 @@ mod parser;
 mod project;
 pub mod protocol;
 mod prove;
+mod reach;
 mod resolve;
 mod semantic;
 mod sha256;
@@ -30,8 +31,10 @@ pub use project::{
     ProjectNotice, ProjectSource, SourceId, SourceMap,
 };
 pub use prove::{
-    ActionProof, Counterexample, Obligation, ObligationKind, ProofReport, Verdict, prove,
+    ActionProof, Counterexample, Fact, Obligation, ObligationKind, ProofReport, ProofScope,
+    TraceArgument, TraceStep, Verdict, prove,
 };
+pub use reach::prove_any_steps;
 pub use simulate::{
     IdempotencyDecision, IdempotencyResult, PhaseResult, SimulationFailure, SimulationOutcome,
     SimulationPhase, SimulationReport, StateChange, StepReport, Value, simulate,

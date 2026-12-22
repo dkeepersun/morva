@@ -23,3 +23,15 @@ _Avoid_: Formal proof, complete contradiction detection
 **One-step proof**:
 Evidence that every run of one action that starts valid, passes its preconditions, and stays in numeric range also satisfies its postconditions.
 _Avoid_: Verified system, correctness proof
+
+**Initial state**:
+A state in which the entity invariants hold and every lifecycle field is in an `initial` state.
+_Avoid_: Default values, scenario givens
+
+**Any-steps proof**:
+A one-step proof for every state that some sequence of runs reaches from an initial state.
+_Avoid_: Model checking result, proof of termination
+
+**Fact**:
+A rule the prover derived from the model and proved for every reachable state; it is evidence, not part of the model.
+_Avoid_: Invariant

@@ -10,6 +10,7 @@ morva parse <file-or-directory>  Print declarations, enum members, fields, param
 morva inspect <file-or-directory>  Print a stable text summary of the semantic model
 morva simulate [--strict] <file-or-directory> <scenario>  Run one checked scenario in memory
 morva prove <file-or-directory> [action]  Prove or refute each rule for one step of every action
+morva prove --any-steps <file-or-directory> [action]  The same for every state that runs reach from an initial state
 morva export <file>  Print the checked-semantics protocol document (always JSON)
 morva capabilities  Print the authoritative capability inventory
 morva help          Show concise usage
@@ -37,7 +38,11 @@ replayed input and writes, `UNKNOWN` with reasons, or `UNREACHABLE`. It exits `0
 only when every rule is proved. With `--format json` the `report` carries
 `summary` counts and `actions[].obligations[]` (`kind`, `location`, `verdict`,
 `reasons`, `counterexample`). An unknown or ambiguous action name is
-`MORVA4006`. See [proofs.md](proofs.md) for what each verdict claims.
+`MORVA4006`. `--any-steps` starts from every state that any sequence of runs
+reaches from an initial state. It also lists the facts it proved on the way, and a
+counterexample is a whole run. In JSON, `scope` is `one_step` or `any_steps`,
+`facts[]` carries `entity`, `when`, `holds`, and `counterexample.steps[]` carries
+`action`, `arguments`, `changes`; both are empty for one step. See [proofs.md](proofs.md) for what each verdict claims.
 
 `simulate` takes a qualified scenario name (`Payouts.Replay`) or a short name that
 is unique in the whole system. `inspect` lists names in qualified form.
