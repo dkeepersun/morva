@@ -9,8 +9,9 @@ use morva_core::json::Json;
 use morva_core::{
     AnalysisFinding, Assignment, CheckMode, ClauseExpression, Declaration, Diagnostic, Document,
     Expr, ExprKind, Notice, NoticeKind, Obligation, ObligationKind, Path, Project,
-    ProjectDiagnostic, ProjectFinding, RunArgument, STRICT_BLOCKING_REASON, ScenarioItem,
-    SimulationPhase, Span, SupportLevel, Value, Verdict, analyze, simulate_with_mode,
+    ProjectDiagnostic, ProjectFinding, ProofScope, RunArgument, STRICT_BLOCKING_REASON,
+    ScenarioItem, SimulationPhase, Span, SupportLevel, TraceArgument, TraceStep, Value, Verdict,
+    analyze, simulate_with_mode,
 };
 
 pub const MACHINE_PROTOCOL: &str = "morva.cli";
@@ -1235,9 +1236,17 @@ pub fn simulate_report_with_mode(
 }
 
 /// The `prove` payload (DKS-1643): the verdict of every obligation of every
-/// action, or of the one named action.
-pub fn prove_report(model: &MachineModel<'_>, action: Option<&str>) -> SimulateOutcome {
-    let report = match morva_core::prove(model.document(), action) {
+/// action, or of the one named action, for the states of `scope` (DKS-1710).
+pub fn prove_report(
+    model: &MachineModel<'_>,
+    action: Option<&str>,
+    scope: ProofScope,
+) -> SimulateOutcome {
+    let result = match scope {
+        ProofScope::OneStep => morva_core::prove(model.document(), action),
+        ProofScope::AnySteps => morva_core::prove_any_steps(model.document(), action),
+    };
+    let report = match result {
         Ok(report) => report,
         Err(item) => {
             return SimulateOutcome::Selection(diagnostic(
@@ -1268,6 +1277,20 @@ pub fn prove_report(model: &MachineModel<'_>, action: Option<&str>) -> SimulateO
             ])
         })
         .collect();
+    let facts = report
+        .facts
+        .iter()
+        .map(|fact| {
+            Json::Object(vec![
+                ("entity", Json::string(&fact.entity)),
+                (
+                    "when",
+                    Json::Array(fact.when.iter().map(|item| Json::string(item)).collect()),
+                ),
+                ("holds", Json::string(&fact.holds)),
+            ])
+        })
+        .collect();
     let count = |verdict| Json::UInt(report.count(verdict) as u64);
     SimulateOutcome::Report {
         success: report.succeeded(),
@@ -1281,9 +1304,32 @@ pub fn prove_report(model: &MachineModel<'_>, action: Option<&str>) -> SimulateO
                     ("unreachable", count("unreachable")),
                 ]),
             ),
+            ("scope", Json::string(report.scope.as_str())),
+            ("facts", Json::Array(facts)),
             ("actions", Json::Array(actions)),
         ]),
     }
+}
+
+fn trace_step_json(step: &TraceStep) -> Json {
+    let arguments = step
+        .arguments
+        .iter()
+        .map(|(name, argument)| {
+            Json::Object(vec![
+                ("parameter", Json::string(name)),
+                match argument {
+                    TraceArgument::Instance(instance) => ("instance", Json::string(instance)),
+                    TraceArgument::Value(value) => ("value", value_json(value)),
+                },
+            ])
+        })
+        .collect();
+    Json::Object(vec![
+        ("action", Json::string(&step.action)),
+        ("arguments", Json::Array(arguments)),
+        ("changes", changes_json(&step.changes)),
+    ])
 }
 
 fn obligation_json(item: &Obligation, model: &MachineModel<'_>) -> Json {
@@ -1308,6 +1354,10 @@ fn obligation_json(item: &Obligation, model: &MachineModel<'_>) -> Json {
         Verdict::Counterexample(found) => Json::Object(vec![
             ("state", state_json(&found.state)),
             ("changes", changes_json(&found.changes)),
+            (
+                "steps",
+                Json::Array(found.steps.iter().map(trace_step_json).collect()),
+            ),
         ]),
         _ => Json::Null,
     };

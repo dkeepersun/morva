@@ -1373,6 +1373,128 @@ impl<'a> Replay<'a> {
         };
         broken.then_some(changes)
     }
+
+    /// The state after one run, if it commits.
+    #[cfg(test)]
+    pub(crate) fn committed(
+        &self,
+        state: &BTreeMap<String, Value>,
+        run: &Run,
+    ) -> Option<BTreeMap<String, Value>> {
+        let action = *self.model.actions.get(run.action.text.as_str())?.first()?;
+        let target = Target::Action(action);
+        let step = run_step(1, run, &target, &[], state.clone(), &self.model);
+        (step.outcome == SimulationOutcome::Committed).then_some(step.state)
+    }
+
+    /// Runs `runs` in order from `initial` exactly as a scenario would,
+    /// idempotency keys included. Returns the writes of every step when all
+    /// steps but the last commit and the last one breaks `goal`.
+    pub(crate) fn trace(
+        &self,
+        initial: &BTreeMap<String, Value>,
+        runs: &[Run],
+        goal: &ReplayGoal<'a>,
+    ) -> Option<Vec<Vec<StateChange>>> {
+        let model = &self.model;
+        let mut state = initial.clone();
+        let mut keys = IdempotencyStore::new();
+        let mut changes = Vec::new();
+        for (position, run) in runs.iter().enumerate() {
+            let action = *model.actions.get(run.action.text.as_str())?.first()?;
+            let target = Target::Action(action);
+            build_bindings(&action.parameters, run, model)?;
+            let step = idempotent_step(position + 1, run, &target, &[], state, model, &mut keys);
+            if position + 1 == runs.len() {
+                let rejected = step.failure.as_ref().is_some_and(|failure| {
+                    matches!(
+                        failure.phase,
+                        SimulationPhase::FinalInvariants | SimulationPhase::Ensures
+                    )
+                });
+                // The step may break several rules; this one must be among them.
+                let mut named: BTreeMap<String, Value> =
+                    scalar_arguments(&action.parameters, run, model)
+                        .ok()?
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), value))
+                        .collect();
+                for (parameter, argument) in action.parameters.iter().zip(&run.arguments) {
+                    let Some(instance) = argument.instance() else {
+                        continue;
+                    };
+                    let prefix = format!("{}.", instance.text);
+                    for (path, value) in &step.initial {
+                        if let Some(field) = path.strip_prefix(&prefix) {
+                            named.insert(format!("{}.{field}", parameter.name.text), value.clone());
+                        }
+                    }
+                }
+                self.violation(action, &named, goal)?;
+                changes.push(step.changes);
+                return rejected.then_some(changes);
+            }
+            let replayed = matches!(
+                step.idempotency,
+                Some(IdempotencyResult {
+                    decision: IdempotencyDecision::Replayed { .. },
+                    ..
+                })
+            );
+            if step.outcome != SimulationOutcome::Committed || replayed {
+                return None;
+            }
+            changes.push(step.changes);
+            state = step.state;
+        }
+        None
+    }
+}
+
+/// The scenario argument that stands for a scalar `value`.
+pub(crate) fn constant_argument(value: &Value) -> Option<RunArgument> {
+    let expression = |kind| Expr {
+        kind,
+        span: crate::Span::default(),
+    };
+    let integer = |value: i64| {
+        Some(expression(if value < 0 {
+            ExprKind::Negate(Box::new(expression(ExprKind::Integer(
+                value.checked_neg()?,
+            ))))
+        } else {
+            ExprKind::Integer(value)
+        }))
+    };
+    let name = |text: &str| Name {
+        text: text.to_owned(),
+        span: crate::Span::default(),
+    };
+    Some(RunArgument::Value(match value {
+        Value::Enum { member, .. } => return Some(RunArgument::Instance(name(member))),
+        Value::Integer(value) | Value::Money { minor: value, .. } => integer(*value)?,
+        Value::Boolean(value) => expression(ExprKind::Boolean(*value)),
+        Value::String(text) => expression(ExprKind::String(text.clone())),
+        Value::Decimal { mantissa, scale } => {
+            let literal = expression(ExprKind::Decimal(DecimalLiteral {
+                mantissa: mantissa.checked_abs()?,
+                scale: *scale,
+            }));
+            if *mantissa < 0 {
+                expression(ExprKind::Negate(Box::new(literal)))
+            } else {
+                literal
+            }
+        }
+        Value::Date(days) => {
+            let (year, month, day) = numeric::civil_from_days(*days);
+            expression(ExprKind::Call {
+                function: name(BuiltinFunction::Date.as_str()),
+                arguments: vec![integer(year)?, integer(month)?, integer(day)?],
+            })
+        }
+        Value::List { .. } => return None,
+    }))
 }
 
 fn collect_model<'a>(declarations: &'a [Declaration], model: &mut Model<'a>) {

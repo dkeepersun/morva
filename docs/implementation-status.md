@@ -14,7 +14,7 @@
 - 单一顶层 system、重复名称、未知/歧义类型、路径、enum member、effect target 检查。
 - Canonical builtin、Boolean 谓词、比较操作数及 effect 值类型检查；解析失败后抑制派生类型诊断。
 - Action 前/后态的保守三态公式矛盾检查（含 `!`/`||`/括号嵌套），以及顺序 effects 最终已知直接赋值与后置公式检查（`MORVA2018/2019`）；无误报原则保持，未报告不代表已证明可满足。
-- 同一状态内谓词的区间与线性推理（DKS-1642），以及 `morva prove` 单步证明（DKS-1643），见 [proofs.md](proofs.md)。
+- 同一状态内谓词的区间与线性推理（DKS-1642），以及 `morva prove` 单步证明（DKS-1643）和 `--any-steps` 多步证明（DKS-1710），见 [proofs.md](proofs.md)。
 - Scenario 结构、action 选择、arity、entity 参数绑定和 given 值检查。
 - `check`、`parse`、`inspect`、`simulate` CLI 与稳定退出码。
 - 四个命令接受单文件或平铺项目目录；core 以同名 system 装配跨文件声明，用 source map 将语法、语义和模拟失败定位回原文件本地 span。

@@ -29,7 +29,7 @@
 - [源码树与职责](source-tree-analysis.md)
 - [CLI 设计与契约](cli.md)
 - [MCP 集成](mcp.md)
-- [静态推理与单步证明](proofs.md)
+- [静态推理与证明](proofs.md)
 
 ## 产品设计与规划
 

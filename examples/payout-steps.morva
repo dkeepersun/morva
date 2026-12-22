@@ -1,0 +1,66 @@
+// DKS-1710: one step at a time, `morva prove` refutes this model, because it
+// also starts from a Submitted payout with a negative amount. No run gets
+// there: Submit checks the amount. `morva prove --any-steps` finds that fact
+// and proves every rule for any number of steps.
+system PayoutSteps {
+  enum PayoutState {
+    Draft
+    Submitted
+    Paid
+    Failed
+  }
+
+  entity Account {
+    available: Money<PHP>
+    frozen: Money<PHP>
+    invariant available >= 0
+  }
+
+  entity Payout {
+    state: PayoutState
+    amount: Money<PHP>
+  }
+
+  lifecycle PayoutFlow for Payout.state {
+    initial Draft
+    final Paid, Failed
+    Draft -> Submitted
+    Submitted -> Paid, Failed
+  }
+
+  action Submit(p: Payout, a: Account, amount: Money<PHP>) {
+    requires p.state == Draft
+    requires amount > 0
+    requires a.available >= amount
+    effects a.available -= amount
+    effects a.frozen += amount
+    effects p.amount = amount
+    effects p.state = Submitted
+  }
+
+  action Fail(p: Payout, a: Account) {
+    requires p.state == Submitted
+    effects a.available += p.amount
+    effects a.frozen -= p.amount
+    effects p.state = Failed
+  }
+
+  action Settle(p: Payout, a: Account) {
+    requires p.state == Submitted
+    effects a.frozen -= p.amount
+    effects p.state = Paid
+    ensures p.amount > 0
+  }
+
+  scenario FailReturnsTheMoney {
+    given a.available = 100
+    given a.frozen = 0
+    given p.state = Draft
+    given p.amount = 0
+    run Submit(p, a, 70)
+    expect a.available == 30
+    run Fail(p, a)
+    expect a.available == 100
+    expect a.frozen == 0
+  }
+}

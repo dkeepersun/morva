@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 8;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -146,6 +146,11 @@ fn construct_support() -> Vec<ConstructSupport> {
     ));
     items.push(item(
         "one-step proof of invariants, ensures, and lifecycles (morva prove)",
+        SupportLevel::Checked,
+        Criticality::Advisory,
+    ));
+    items.push(item(
+        "proof over any number of steps from an initial state (morva prove --any-steps)",
         SupportLevel::Checked,
         Criticality::Advisory,
     ));

@@ -1067,3 +1067,121 @@ impl RebaseSpans for Path {
         Some(())
     }
 }
+
+impl std::fmt::Display for Expr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&format_expr(self))
+    }
+}
+
+/// Morva source text for `expression`.
+fn format_expr(expression: &Expr) -> String {
+    match &expression.kind {
+        ExprKind::Integer(value) => value.to_string(),
+        ExprKind::Boolean(value) => value.to_string(),
+        ExprKind::Path(path) => path.display(),
+        ExprKind::Binary {
+            left,
+            operator,
+            right,
+        } => {
+            format!(
+                "{} {} {}",
+                format_expr(left),
+                operator.as_str(),
+                format_expr(right)
+            )
+        }
+        ExprKind::Not(operand) => {
+            if matches!(operand.kind, ExprKind::Binary { .. } | ExprKind::Or { .. }) {
+                format!("!({})", format_expr(operand))
+            } else {
+                format!("!{}", format_expr(operand))
+            }
+        }
+        ExprKind::Or { left, right } => {
+            format!("{} || {}", format_expr(left), format_expr(right))
+        }
+        ExprKind::Decimal(literal) => literal.to_string(),
+        ExprKind::String(text) => format!("{text:?}"),
+        ExprKind::Negate(operand) => {
+            if matches!(operand.kind, ExprKind::Arithmetic { .. }) {
+                format!("-({})", format_expr(operand))
+            } else {
+                format!("-{}", format_expr(operand))
+            }
+        }
+        ExprKind::Arithmetic {
+            left,
+            operator,
+            right,
+        } => {
+            let additive = |expression: &Expr| {
+                matches!(
+                    expression.kind,
+                    ExprKind::Arithmetic {
+                        operator: ArithmeticOperator::Add | ArithmeticOperator::Subtract,
+                        ..
+                    }
+                )
+            };
+            let wrap = |expression: &Expr, needed: bool| {
+                if needed {
+                    format!("({})", format_expr(expression))
+                } else {
+                    format_expr(expression)
+                }
+            };
+            let multiply = *operator == ArithmeticOperator::Multiply;
+            let left_text = wrap(left, multiply && additive(left));
+            let right_text = wrap(
+                right,
+                (multiply || *operator == ArithmeticOperator::Subtract) && additive(right)
+                    || multiply && matches!(right.kind, ExprKind::Arithmetic { .. }),
+            );
+            format!("{left_text} {} {right_text}", operator.as_str())
+        }
+        ExprKind::Call {
+            function,
+            arguments,
+        } => format!(
+            "{}({})",
+            function.text,
+            arguments
+                .iter()
+                .map(format_expr)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ExprKind::Aggregate {
+            function,
+            binder,
+            source,
+            filters,
+            value,
+        } => {
+            let mut text = format!(
+                "{}({} in {}",
+                function.as_str(),
+                binder.text,
+                source.display()
+            );
+            for filter in filters {
+                text.push_str(&format!(" where {}", format_expr(filter)));
+            }
+            if let Some(value) = value {
+                text.push_str(&format!(", {}", format_expr(value)));
+            }
+            text.push(')');
+            text
+        }
+        ExprKind::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}

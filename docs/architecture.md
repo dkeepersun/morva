@@ -55,7 +55,8 @@ presentation     language semantics
 | `semantic.rs` | 建索引并检查声明、引用、effect、scenario 结构和有限字面量事实一致性 | 形式化证明、完整类型系统 |
 | `linear.rs` | 有上限的精确线性算术判定（DKS-1642） | 非线性算术、第三方求解器 |
 | `encode.rs` | 把已检查的表达式放宽翻译为线性约束 | 判定、报告 |
-| `prove.rs` | 单步证明与经模拟器确认的反例（DKS-1643） | 多步可达性、并发 |
+| `prove.rs` | 单步证明与经模拟器确认的反例（DKS-1643） | 多步、并发 |
+| `reach.rs` | 从初始状态出发的任意多步证明：归纳找事实，有界搜索反例（DKS-1710） | 并发、无界搜索 |
 | `diagnostic.rs` | 稳定 code/message/span 数据模型 | 行列和终端渲染 |
 | `simulate.rs` | runtime `Value`/report 模型；解释一个已检查 scenario 的内存状态变化 | IO、应用代码、持久化、并发 |
 

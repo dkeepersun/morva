@@ -1,4 +1,5 @@
-//! One-step proofs of invariants and postconditions (DKS-1643).
+//! One-step proofs of invariants and postconditions (DKS-1643). Proofs over any
+//! number of steps build on the same encoding in [`crate::reach`] (DKS-1710).
 //!
 //! For one action the question is: starting from any state that satisfies the
 //! entity invariants and the action's `requires`, does running the effects
@@ -24,8 +25,42 @@ use crate::{Diagnostic, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProofReport {
+    pub scope: ProofScope,
+    /// What every reachable instance satisfies beyond its declared
+    /// invariants. Empty for [`ProofScope::OneStep`].
+    pub facts: Vec<Fact>,
     /// Actions in source order.
     pub actions: Vec<ActionProof>,
+}
+
+/// The states a report's verdicts start from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofScope {
+    /// One run from any state that satisfies the entity invariants.
+    OneStep,
+    /// One run from any state that some sequence of runs reaches from an
+    /// initial state: entity invariants hold and every lifecycle field is in
+    /// an `initial` state.
+    AnySteps,
+}
+
+impl ProofScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneStep => "one_step",
+            Self::AnySteps => "any_steps",
+        }
+    }
+}
+
+/// A rule the prover found and proved for every reachable instance of
+/// `entity`: `holds` is true whenever one of the `when` conditions is, or
+/// always when there is none. Both are Morva source text over its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact {
+    pub entity: String,
+    pub when: Vec<String>,
+    pub holds: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +108,8 @@ pub enum Verdict {
     Counterexample(Counterexample),
     /// Neither proved nor refuted.
     Unknown { reasons: Vec<String> },
-    /// No valid state passes `requires`, so the action can never run and the
-    /// rule says nothing.
+    /// No state the report starts from passes `requires`, so the action can
+    /// never run and the rule says nothing.
     Unreachable,
 }
 
@@ -89,14 +124,32 @@ impl Verdict {
     }
 }
 
-/// Names are the action's parameters: `account.balance`, or `amount` for a
-/// scalar parameter.
+/// In a one-step report, names are the action's parameters: `account.balance`,
+/// or `amount` for a scalar parameter. With `steps`, they are the instances
+/// the steps name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counterexample {
-    /// The values the model mentions, before the action.
+    /// The values the model mentions, before the action or the first step.
     pub state: BTreeMap<String, Value>,
-    /// Every write of the action, in order.
+    /// Every write of the action (the last step), in order.
     pub changes: Vec<StateChange>,
+    /// The whole run from an initial state; its last step breaks the rule.
+    /// Empty in a one-step report.
+    pub steps: Vec<TraceStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceStep {
+    pub action: String,
+    /// Parameter names with their arguments, in order.
+    pub arguments: Vec<(String, TraceArgument)>,
+    pub changes: Vec<StateChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraceArgument {
+    Instance(String),
+    Value(Value),
 }
 
 impl ProofReport {
@@ -128,33 +181,7 @@ pub fn prove(document: &Document, action: Option<&str>) -> Result<ProofReport, D
     let document = qualified.as_ref();
     let mut actions = Vec::new();
     collect_actions(&document.declarations, &mut actions);
-    if let Some(name) = action {
-        let names = || actions.iter().map(|item| item.name.text.as_str());
-        let selected = if names().any(|known| known == name) {
-            name
-        } else {
-            match crate::resolve::qualified_candidates(names(), name).as_slice() {
-                [only] => *only,
-                [] => {
-                    return Err(Diagnostic::new(
-                        "MORVA4006",
-                        format!("unknown action '{name}'"),
-                        document.span,
-                    ));
-                }
-                many => {
-                    return Err(Diagnostic::new(
-                        "MORVA4006",
-                        format!(
-                            "action '{name}' is ambiguous; use one of {}",
-                            many.join(", ")
-                        ),
-                        document.span,
-                    ));
-                }
-            }
-        };
-        let selected = selected.to_owned();
+    if let Some(selected) = select_action(document, &actions, action)? {
         actions.retain(|item| item.name.text == selected);
     }
     let index = build_type_index(document);
@@ -162,6 +189,8 @@ pub fn prove(document: &Document, action: Option<&str>) -> Result<ProofReport, D
     collect_lifecycles(&document.declarations, &mut lifecycles);
     let replay = Replay::new(document);
     Ok(ProofReport {
+        scope: ProofScope::OneStep,
+        facts: Vec::new(),
         actions: actions
             .into_iter()
             .map(|action| ActionProof {
@@ -173,7 +202,31 @@ pub fn prove(document: &Document, action: Option<&str>) -> Result<ProofReport, D
     })
 }
 
-fn collect_actions<'a>(declarations: &'a [Declaration], actions: &mut Vec<&'a Action>) {
+/// The qualified name of the action a caller asked for, if any.
+pub(crate) fn select_action(
+    document: &Document,
+    actions: &[&Action],
+    action: Option<&str>,
+) -> Result<Option<String>, Diagnostic> {
+    let Some(name) = action else {
+        return Ok(None);
+    };
+    let names = || actions.iter().map(|item| item.name.text.as_str());
+    if names().any(|known| known == name) {
+        return Ok(Some(name.to_owned()));
+    }
+    let message = match crate::resolve::qualified_candidates(names(), name).as_slice() {
+        [only] => return Ok(Some((*only).to_owned())),
+        [] => format!("unknown action '{name}'"),
+        many => format!(
+            "action '{name}' is ambiguous; use one of {}",
+            many.join(", ")
+        ),
+    };
+    Err(Diagnostic::new("MORVA4006", message, document.span))
+}
+
+pub(crate) fn collect_actions<'a>(declarations: &'a [Declaration], actions: &mut Vec<&'a Action>) {
     for declaration in declarations {
         if let Declaration::Action(action) = declaration {
             actions.push(action);
@@ -183,25 +236,28 @@ fn collect_actions<'a>(declarations: &'a [Declaration], actions: &mut Vec<&'a Ac
 }
 
 /// An obligation together with the formula that holds when it is broken.
-struct Goal<'a> {
-    kind: ObligationKind,
-    span: Span,
-    broken: Formula,
-    replay: ReplayGoal<'a>,
+pub(crate) struct Goal<'a> {
+    pub(crate) kind: ObligationKind,
+    pub(crate) span: Span,
+    pub(crate) broken: Formula,
+    pub(crate) replay: ReplayGoal<'a>,
 }
 
-fn prove_action<'a>(
+/// One run of an action as formulas.
+pub(crate) struct EncodedStep<'a> {
+    /// Entity invariants, `requires` and action invariants before the run.
+    pub(crate) assumptions: Vec<Formula>,
+    pub(crate) goals: Vec<Goal<'a>>,
+    /// Values after the effects, by `parameter.field`.
+    pub(crate) written: BTreeMap<String, Linear>,
+}
+
+/// The entity parameters of `action`, by name.
+pub(crate) fn entity_parameters<'a>(
     action: &'a Action,
     index: &'a TypeIndex<'a>,
-    lifecycles: &LifecycleIndex<'a>,
-    replay: &Replay<'a>,
-) -> Vec<Obligation> {
-    let parameters: HashMap<&str, &Parameter> = action
-        .parameters
-        .iter()
-        .map(|parameter| (parameter.name.text.as_str(), parameter))
-        .collect();
-    let entities: Vec<(&str, &'a Entity)> = action
+) -> Vec<(&'a str, &'a Entity)> {
+    action
         .parameters
         .iter()
         .filter_map(
@@ -210,16 +266,31 @@ fn prove_action<'a>(
                 _ => None,
             },
         )
+        .collect()
+}
+
+/// Encodes one run whose values before it are `before`, keyed like
+/// [`EncodedStep::written`]. A value missing there is a variable of its own.
+pub(crate) fn encode_step<'a>(
+    encoder: &mut Encoder<'a>,
+    action: &'a Action,
+    index: &'a TypeIndex<'a>,
+    lifecycles: &LifecycleIndex<'a>,
+    before: &BTreeMap<String, Linear>,
+) -> EncodedStep<'a> {
+    let parameters: HashMap<&str, &Parameter> = action
+        .parameters
+        .iter()
+        .map(|parameter| (parameter.name.text.as_str(), parameter))
         .collect();
-    let mut encoder = Encoder::new(index);
-    let before = BTreeMap::new();
+    let entities = entity_parameters(action, index);
     let mut assumptions = Vec::new();
     for (parameter, entity) in &entities {
         for invariant in &entity.invariants {
             let scope = Scope {
                 parameters: &HashMap::new(),
                 entity: Some((parameter, entity)),
-                written: &before,
+                written: before,
             };
             assumptions.push(encoder.predicate(invariant, true, &scope));
         }
@@ -227,13 +298,13 @@ fn prove_action<'a>(
     let entry = Scope {
         parameters: &parameters,
         entity: None,
-        written: &before,
+        written: before,
     };
     for expression in predicates(action, &[ClauseKind::Requires, ClauseKind::Invariant]) {
         assumptions.push(encoder.predicate(expression, true, &entry));
     }
 
-    let mut written: BTreeMap<String, Linear> = BTreeMap::new();
+    let mut written = before.clone();
     let mut last_writes: BTreeMap<String, &Assignment> = BTreeMap::new();
     for assignment in assignments(action) {
         let path = assignment.target.display();
@@ -271,13 +342,7 @@ fn prove_action<'a>(
     let mut goals = Vec::new();
     for assignment in last_writes.values() {
         goals.extend(lifecycle_goal(
-            assignment,
-            &entities,
-            index,
-            lifecycles,
-            &mut encoder,
-            &entry,
-            &written,
+            assignment, &entities, index, lifecycles, encoder, &entry, &written,
         ));
     }
     goals.sort_by_key(|goal| goal.span.start);
@@ -319,24 +384,44 @@ fn prove_action<'a>(
         });
     }
 
+    EncodedStep {
+        assumptions,
+        goals,
+        written,
+    }
+}
+
+pub(crate) fn opaque_reason(rule: &OpaqueRule) -> String {
+    format!("the action contains an opaque rule: {:?}", rule.reason)
+}
+
+fn prove_action<'a>(
+    action: &'a Action,
+    index: &'a TypeIndex<'a>,
+    lifecycles: &LifecycleIndex<'a>,
+    replay: &Replay<'a>,
+) -> Vec<Obligation> {
+    let mut encoder = Encoder::new(index);
+    let step = encode_step(&mut encoder, action, index, lifecycles, &BTreeMap::new());
+    let entities = entity_parameters(action, index);
     let prover = Prover {
         action,
         entities: &entities,
         index,
-        encoder: &encoder,
-        assumptions: &assumptions,
+        solver: Solver {
+            encoder: &encoder,
+            assumptions: &step.assumptions,
+        },
         replay,
     };
-    let unreachable = !goals.is_empty() && prover.refuted(None);
+    let goals = step.goals;
+    let unreachable = !goals.is_empty() && prover.solver.refuted(None);
     goals
         .into_iter()
         .map(|goal| Obligation {
             verdict: if let Some(rule) = action.opaque_rules.first() {
                 Verdict::Unknown {
-                    reasons: vec![format!(
-                        "the action contains an opaque rule: {:?}",
-                        rule.reason
-                    )],
+                    reasons: vec![opaque_reason(rule)],
                 }
             } else if unreachable {
                 Verdict::Unreachable
@@ -349,11 +434,11 @@ fn prove_action<'a>(
         .collect()
 }
 
-fn predicates<'a>(action: &'a Action, kinds: &[ClauseKind]) -> Vec<&'a Expr> {
+pub(crate) fn predicates<'a>(action: &'a Action, kinds: &[ClauseKind]) -> Vec<&'a Expr> {
     crate::simulate::action_predicates(action, kinds)
 }
 
-fn assignments(action: &Action) -> Vec<&Assignment> {
+pub(crate) fn assignments(action: &Action) -> Vec<&Assignment> {
     crate::simulate::action_effects(action)
 }
 
@@ -419,17 +504,15 @@ fn lifecycle_goal<'a>(
     })
 }
 
-struct Prover<'p, 'a> {
-    action: &'a Action,
-    entities: &'p [(&'p str, &'a Entity)],
-    index: &'a TypeIndex<'a>,
-    encoder: &'p Encoder<'a>,
-    assumptions: &'p [Formula],
-    replay: &'p Replay<'a>,
+/// Queries over one set of encoded assumptions.
+#[derive(Clone, Copy)]
+pub(crate) struct Solver<'p, 'a> {
+    pub(crate) encoder: &'p Encoder<'a>,
+    pub(crate) assumptions: &'p [Formula],
 }
 
-impl Prover<'_, '_> {
-    fn query(&self, goal: Option<&Formula>, ranges: bool) -> Outcome {
+impl Solver<'_, '_> {
+    pub(crate) fn query(&self, goal: Option<&Formula>, ranges: bool) -> Outcome {
         let mut formulas = self.assumptions.to_vec();
         formulas.extend(goal.cloned());
         formulas.extend(self.encoder.definitions.iter().cloned());
@@ -440,36 +523,13 @@ impl Prover<'_, '_> {
     }
 
     /// Ranges make queries larger and rarely matter, so they come second.
-    fn refuted(&self, goal: Option<&Formula>) -> bool {
+    pub(crate) fn refuted(&self, goal: Option<&Formula>) -> bool {
         self.query(goal, false) == Outcome::Unsat || self.query(goal, true) == Outcome::Unsat
-    }
-
-    fn verdict(&self, goal: &Goal<'_>) -> Verdict {
-        let mut limited = false;
-        for ranges in [false, true] {
-            match self.query(Some(&goal.broken), ranges) {
-                Outcome::Unsat => return Verdict::Proved,
-                Outcome::Sat(solution) => {
-                    if let Some(found) = self.counterexample(&solution, goal) {
-                        return Verdict::Counterexample(found);
-                    }
-                }
-                Outcome::Unknown => limited = true,
-            }
-        }
-        let mut reasons = self.unmodeled(&goal.broken);
-        if limited {
-            reasons.push("the static solver reached its limit".to_owned());
-        }
-        if reasons.is_empty() {
-            reasons.push("a possible violation could not be confirmed by simulation".to_owned());
-        }
-        Verdict::Unknown { reasons }
     }
 
     /// Reasons for unmodeled values that can influence `goal`: those that
     /// share variables with it, directly or through other formulas.
-    fn unmodeled(&self, goal: &Formula) -> Vec<String> {
+    pub(crate) fn unmodeled(&self, goal: &Formula) -> Vec<String> {
         let mut reached = BTreeSet::new();
         goal.variables(&mut reached);
         let groups: Vec<BTreeSet<_>> = self
@@ -494,6 +554,39 @@ impl Prover<'_, '_> {
             }
         }
     }
+}
+
+struct Prover<'p, 'a> {
+    action: &'a Action,
+    entities: &'p [(&'p str, &'a Entity)],
+    index: &'a TypeIndex<'a>,
+    solver: Solver<'p, 'a>,
+    replay: &'p Replay<'a>,
+}
+
+impl Prover<'_, '_> {
+    fn verdict(&self, goal: &Goal<'_>) -> Verdict {
+        let mut limited = false;
+        for ranges in [false, true] {
+            match self.solver.query(Some(&goal.broken), ranges) {
+                Outcome::Unsat => return Verdict::Proved,
+                Outcome::Sat(solution) => {
+                    if let Some(found) = self.counterexample(&solution, goal) {
+                        return Verdict::Counterexample(found);
+                    }
+                }
+                Outcome::Unknown => limited = true,
+            }
+        }
+        let mut reasons = self.solver.unmodeled(&goal.broken);
+        if limited {
+            reasons.push("the static solver reached its limit".to_owned());
+        }
+        if reasons.is_empty() {
+            reasons.push("a possible violation could not be confirmed by simulation".to_owned());
+        }
+        Verdict::Unknown { reasons }
+    }
 
     /// Turns a solution into concrete values and keeps it only when the
     /// simulator agrees that the run reaches the rule and breaks it.
@@ -505,12 +598,12 @@ impl Prover<'_, '_> {
             if matches!(resolved, ResolvedType::Entity(_)) {
                 return Some(());
             }
-            let variable = self.encoder.variable_of(&path);
+            let variable = self.solver.encoder.variable_of(&path);
             if variable.is_some() || matches!(resolved, ResolvedType::List(_)) {
                 shown.insert(path.clone());
             }
             let number = variable.map_or(Rational::ZERO, |variable| solution[variable]);
-            state.insert(path, self.concrete(number, resolved)?);
+            state.insert(path, concrete(self.solver.encoder, number, resolved)?);
             Some(())
         };
         for parameter in &self.action.parameters {
@@ -528,54 +621,60 @@ impl Prover<'_, '_> {
         state.retain(|path, _| {
             shown.contains(path) || changes.iter().any(|change| change.path == *path)
         });
-        Some(Counterexample { state, changes })
-    }
-
-    fn concrete(&self, number: Rational, resolved: ResolvedType<'_>) -> Option<Value> {
-        let whole = || i64::try_from(number.as_integer()?).ok();
-        Some(match resolved {
-            ResolvedType::Builtin(BuiltinType::Integer) => Value::Integer(whole()?),
-            ResolvedType::Money(currency) => Value::Money {
-                currency: currency.as_str().to_owned(),
-                minor: whole()?,
-            },
-            ResolvedType::Builtin(BuiltinType::Decimal) => {
-                let (scale, factor) = (0..=18).find_map(|scale| {
-                    let power = crate::numeric::pow10(scale)?;
-                    (power % number.denominator() == 0)
-                        .then_some((scale, power / number.denominator()))
-                })?;
-                Value::Decimal {
-                    mantissa: number.numerator().checked_mul(factor)?,
-                    scale,
-                }
-            }
-            ResolvedType::Builtin(BuiltinType::Boolean) => Value::Boolean(whole()? == 1),
-            ResolvedType::Builtin(BuiltinType::Date) => {
-                crate::numeric::checked_date(whole()?).ok()?
-            }
-            ResolvedType::Builtin(BuiltinType::String | BuiltinType::Id) => {
-                let position = number.as_integer()?;
-                Value::String(match self.encoder.literal(position) {
-                    Some(text) => text.to_owned(),
-                    None => format!("text{position}"),
-                })
-            }
-            ResolvedType::Enum(enumeration) => Value::Enum {
-                type_name: enumeration.name.text.clone(),
-                member: enumeration
-                    .members
-                    .get(usize::try_from(whole()?).ok()?)?
-                    .text
-                    .clone(),
-            },
-            ResolvedType::List(entity) => Value::List {
-                element: entity.name.text.clone(),
-                items: Vec::new(),
-            },
-            ResolvedType::Entity(_) => return None,
+        Some(Counterexample {
+            state,
+            changes,
+            steps: Vec::new(),
         })
     }
+}
+
+/// The run-time value a solution's number stands for.
+pub(crate) fn concrete(
+    encoder: &Encoder<'_>,
+    number: Rational,
+    resolved: ResolvedType<'_>,
+) -> Option<Value> {
+    let whole = || i64::try_from(number.as_integer()?).ok();
+    Some(match resolved {
+        ResolvedType::Builtin(BuiltinType::Integer) => Value::Integer(whole()?),
+        ResolvedType::Money(currency) => Value::Money {
+            currency: currency.as_str().to_owned(),
+            minor: whole()?,
+        },
+        ResolvedType::Builtin(BuiltinType::Decimal) => {
+            let (scale, factor) = (0..=18).find_map(|scale| {
+                let power = crate::numeric::pow10(scale)?;
+                (power % number.denominator() == 0).then_some((scale, power / number.denominator()))
+            })?;
+            Value::Decimal {
+                mantissa: number.numerator().checked_mul(factor)?,
+                scale,
+            }
+        }
+        ResolvedType::Builtin(BuiltinType::Boolean) => Value::Boolean(whole()? == 1),
+        ResolvedType::Builtin(BuiltinType::Date) => crate::numeric::checked_date(whole()?).ok()?,
+        ResolvedType::Builtin(BuiltinType::String | BuiltinType::Id) => {
+            let position = number.as_integer()?;
+            Value::String(match encoder.literal(position) {
+                Some(text) => text.to_owned(),
+                None => format!("text{position}"),
+            })
+        }
+        ResolvedType::Enum(enumeration) => Value::Enum {
+            type_name: enumeration.name.text.clone(),
+            member: enumeration
+                .members
+                .get(usize::try_from(whole()?).ok()?)?
+                .text
+                .clone(),
+        },
+        ResolvedType::List(entity) => Value::List {
+            element: entity.name.text.clone(),
+            items: Vec::new(),
+        },
+        ResolvedType::Entity(_) => return None,
+    })
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ pub(crate) struct Scope<'s> {
     pub(crate) written: &'s BTreeMap<String, Linear>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Encoder<'a> {
     index: &'a TypeIndex<'a>,
     integer: Vec<bool>,

@@ -311,7 +311,7 @@ impl Formula {
         }
     }
 
-    fn holds(&self, solution: &[Rational]) -> Option<bool> {
+    pub(crate) fn holds(&self, solution: &[Rational]) -> Option<bool> {
         match self {
             Self::Constant(value) => Some(*value),
             Self::Atom(constraint) => constraint.holds(solution),

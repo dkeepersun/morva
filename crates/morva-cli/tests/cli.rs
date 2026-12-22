@@ -1234,7 +1234,7 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v8\n"));
+    assert!(stdout.starts_with("capabilities: v9\n"));
     assert!(stdout.contains(
         "\ndeclarations: system, module, entity, enum, lifecycle, action, dispatch, scenario\n"
     ));
@@ -1506,7 +1506,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 8"));
+    assert!(stdout.contains("\"version\": 9"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",
@@ -1753,4 +1753,55 @@ fn prove_reports_verdicts_and_exits_by_result() {
     let unknown = morva(&["prove", path, "Missing"]);
     assert_eq!(unknown.status.code(), Some(1));
     assert!(text(&unknown.stderr).contains("MORVA4006"));
+}
+
+#[test]
+fn prove_any_steps_reports_facts_and_whole_runs() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/payout-steps.morva"
+    );
+    assert_eq!(morva(&["prove", model]).status.code(), Some(1));
+    let proved = morva(&["prove", "--any-steps", model]);
+    assert_eq!(proved.status.code(), Some(0));
+    let output = text(&proved.stdout);
+    assert!(
+        output.contains(
+            "  Payout: when state == Submitted or state == Paid or state == Failed: amount > 0\n"
+        ),
+        "{output}"
+    );
+
+    let project = temporary_project("prove-any-steps");
+    let source = fs::read_to_string(model)
+        .unwrap()
+        .replace("requires amount > 0", "");
+    fs::write(project.join("payout.morva"), source).unwrap();
+    let path = project.to_str().unwrap();
+    let broken = morva(&["prove", path, "Fail", "--any-steps"]);
+    assert_eq!(broken.status.code(), Some(1));
+    let output = text(&broken.stdout);
+    assert!(
+        output.contains("    step 1: Submit(p: payout1, a: account1, amount: "),
+        "{output}"
+    );
+    assert!(output.contains("    step 2: Fail(p: payout1, "), "{output}");
+
+    let json = morva(&["prove", "--any-steps", "--format", "json", path]);
+    let output = text(&json.stdout);
+    for part in [
+        "\"scope\": \"any_steps\"",
+        "\"facts\": [",
+        "\"steps\": [",
+        "\"instance\": \"payout1\"",
+    ] {
+        assert!(output.contains(part), "{part}: {output}");
+    }
+    let single = morva(&["prove", "--format", "json", path]);
+    assert!(text(&single.stdout).contains("\"scope\": \"one_step\""));
+
+    assert_eq!(
+        morva(&["check", "--any-steps", path]).status.code(),
+        Some(2)
+    );
 }

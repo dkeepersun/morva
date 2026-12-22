@@ -350,9 +350,9 @@ Effects 仍按源码顺序解释。每个路径最后一次直接字面量 `=` �
 
 当前不做 entity invariant 参数实例化、scenario/action 内联、未写路径跨阶段推理或 compound effect 折叠，因此未报告不代表已证明可满足。
 
-### 单步证明（DKS-1643）
+### 单步与多步证明（DKS-1643、DKS-1710）
 
-`morva prove <file-or-directory> [action]` 对 action 的每条 entity invariant、action invariant、`ensures` 和 lifecycle 写入给出 `PROVED`、`COUNTEREXAMPLE`、`UNKNOWN` 或 `UNREACHABLE`。它只覆盖执行一次动作，不覆盖多步可达性与并发。各结论的确切含义、前提和可推理的写法见 [静态推理与单步证明](proofs.md)。未知或有歧义的 action 名报 `MORVA4006`。示例：`examples/wallet-debit.morva`。
+`morva prove <file-or-directory> [action]` 对 action 的每条 entity invariant、action invariant、`ensures` 和 lifecycle 写入给出 `PROVED`、`COUNTEREXAMPLE`、`UNKNOWN` 或 `UNREACHABLE`。默认只覆盖从任何合法状态执行一次动作；加 `--any-steps` 则覆盖从初始状态出发、任意多步之后的每一次执行（DKS-1710，示例 `examples/payout-steps.morva`）。两者都不覆盖并发。各结论的确切含义、前提和可推理的写法见 [静态推理与证明](proofs.md)。未知或有歧义的 action 名报 `MORVA4006`。示例：`examples/wallet-debit.morva`。
 
 ## 5. 兼容容器
 
