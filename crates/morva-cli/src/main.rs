@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use morva_core::json::Json;
+use morva_core::protocol::{ProtocolBuildError, ResultStatus, checked_semantics_single_file};
 use morva_core::{
     Action, AnalysisFinding, ArithmeticOperator, CheckMode, ClauseExpression, Declaration,
     Diagnostic, Document, Entity, Enum, Expr, ExprKind, Notice, NoticeKind, Project,
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
         ([command, path], OutputFormat::Human) if command == "parse" || command == "inspect" => {
             run(command, path)
         }
+        ([command, path], _) if command == "export" => run_export(path),
         ([command, path, scenario], OutputFormat::Human) if command == "simulate" => {
             run_simulation(path, scenario, mode)
         }
@@ -242,6 +244,38 @@ fn run_inspect_json(path: &str) -> ExitCode {
         ],
     ));
     ExitCode::SUCCESS
+}
+
+/// Prints the checked-semantics document of one file. The output is always
+/// JSON; an invalid model still yields a document that carries its findings.
+fn run_export(path: &str) -> ExitCode {
+    let (path, source) = match load_model(path) {
+        Ok(LoadedModel::Single { source, .. }) => (source.path, source.source),
+        Err(LoadFailure::SingleModel { path, source, .. }) => (path, source),
+        Ok(LoadedModel::Project { .. }) | Err(LoadFailure::ProjectModel { .. }) => {
+            return machine_error("export", "usage", "export takes one .morva file");
+        }
+        Err(LoadFailure::Input(message)) => return machine_error("export", "input", &message),
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let document = match checked_semantics_single_file(&name, &source) {
+        Ok(document) => document,
+        Err(ProtocolBuildError::InvalidLogicalName(message)) => {
+            return machine_error("export", "input", &message);
+        }
+        Err(ProtocolBuildError::Projection(message)) => {
+            return machine_error("export", "internal", &message);
+        }
+    };
+    match document.to_canonical_json() {
+        Ok(json) => print!("{json}"),
+        Err(error) => return machine_error("export", "internal", &format!("{:?}", error.0)),
+    }
+    if document.result.status == ResultStatus::Valid {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn run_capabilities_json() -> ExitCode {
@@ -1332,6 +1366,20 @@ fn inspect_document(document: &Document, notices: &[Notice]) {
             counts(morva_core::ClauseKind::Invariant)
         );
     }
+    let mut lifecycles = Vec::new();
+    collect_lifecycles(&document.declarations, &mut lifecycles);
+    if !lifecycles.is_empty() {
+        println!("lifecycles: {}", lifecycles.len());
+    }
+    for lifecycle in lifecycles {
+        println!(
+            "  {}: {}.{}, {} transition(s)",
+            lifecycle.name.text,
+            lifecycle.entity.text,
+            lifecycle.field.text,
+            lifecycle.transitions.len()
+        );
+    }
     println!("scenarios: {}", scenarios.len());
     for scenario in scenarios {
         let givens = scenario
@@ -1344,9 +1392,18 @@ fn inspect_document(document: &Document, notices: &[Notice]) {
             .iter()
             .filter(|item| matches!(item, ScenarioItem::Expect(_)))
             .count();
+        let runs = scenario
+            .items
+            .iter()
+            .filter(|item| matches!(item, ScenarioItem::Run(_)))
+            .count();
         println!(
-            "  {}: {} given(s), 1 run, {} expect(s)",
-            scenario.name.text, givens, expects
+            "  {}: {} given(s), {} run{}, {} expect(s)",
+            scenario.name.text,
+            givens,
+            runs,
+            if runs == 1 { "" } else { "s" },
+            expects
         );
     }
     print_unmodeled_summary(notices);
@@ -1429,6 +1486,18 @@ fn collect_semantic_items<'a>(
             actions,
             scenarios,
         );
+    }
+}
+
+fn collect_lifecycles<'a>(
+    declarations: &'a [Declaration],
+    lifecycles: &mut Vec<&'a morva_core::Lifecycle>,
+) {
+    for declaration in declarations {
+        if let Declaration::Lifecycle(lifecycle) = declaration {
+            lifecycles.push(lifecycle);
+        }
+        collect_lifecycles(declaration.declarations(), lifecycles);
     }
 }
 
@@ -1575,6 +1644,6 @@ fn print_capabilities() {
 
 fn help() {
     println!(
-        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
+        "Morva semantic model tools\n\nUsage:\n  morva check [--strict] [--format json] <file-or-directory>\n  morva parse [--format json] <file-or-directory>\n  morva inspect [--format json] <file-or-directory>\n  morva simulate [--strict] [--format json] <file-or-directory> <scenario>\n  morva export <file>\n  morva capabilities [--format json]\n  morva help\n\n--strict fails on critical declarations (atomic, idempotent, timeout, retry)\nthat Morva parses but does not check or execute."
     );
 }

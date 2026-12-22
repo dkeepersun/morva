@@ -863,6 +863,8 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
     let mut entities = Vec::new();
     let mut actions = Vec::new();
     let mut scenarios = Vec::new();
+    let mut lifecycles = Vec::new();
+    collect_lifecycles(&document.declarations, &mut lifecycles);
     collect_semantic_items(
         &document.declarations,
         &mut enumerations,
@@ -962,6 +964,25 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
             ),
         ),
         (
+            "lifecycles",
+            Json::Array(
+                lifecycles
+                    .iter()
+                    .map(|lifecycle| {
+                        Json::Object(vec![
+                            ("name", Json::string(&lifecycle.name.text)),
+                            ("entity", Json::string(&lifecycle.entity.text)),
+                            ("field", Json::string(&lifecycle.field.text)),
+                            (
+                                "transition_count",
+                                Json::UInt(lifecycle.transitions.len() as u64),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
             "scenarios",
             Json::Array(
                 scenarios
@@ -977,10 +998,15 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
                             .iter()
                             .filter(|item| matches!(item, ScenarioItem::Expect(_)))
                             .count() as u64;
+                        let runs = scenario
+                            .items
+                            .iter()
+                            .filter(|item| matches!(item, ScenarioItem::Run(_)))
+                            .count() as u64;
                         Json::Object(vec![
                             ("name", Json::string(&scenario.name.text)),
                             ("given_count", Json::UInt(givens)),
-                            ("run_count", Json::UInt(1)),
+                            ("run_count", Json::UInt(runs)),
                             ("expect_count", Json::UInt(expects)),
                         ])
                     })
@@ -1046,6 +1072,18 @@ fn collect_semantic_items<'a>(
             actions,
             scenarios,
         );
+    }
+}
+
+fn collect_lifecycles<'a>(
+    declarations: &'a [Declaration],
+    lifecycles: &mut Vec<&'a morva_core::Lifecycle>,
+) {
+    for declaration in declarations {
+        if let Declaration::Lifecycle(lifecycle) = declaration {
+            lifecycles.push(lifecycle);
+        }
+        collect_lifecycles(declaration.declarations(), lifecycles);
     }
 }
 

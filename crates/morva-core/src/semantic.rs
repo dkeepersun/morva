@@ -789,7 +789,7 @@ fn check_dispatch(
 /// `given b.rows = [r1, r2]` names row instances of the list's element
 /// entity. Their fields are then given like run-argument fields. An instance
 /// keeps one entity type for the whole scenario and appears once per list.
-fn bind_list_rows<'a>(
+pub(crate) fn bind_list_rows<'a>(
     scenario: &'a Scenario,
     arguments: &mut HashMap<&'a str, &'a Entity>,
     types: &'a TypeIndex<'a>,
@@ -2917,6 +2917,20 @@ fn unknown_reference(name: &Name, diagnostics: &mut Vec<Diagnostic>) {
         format!("unknown reference '{}'", name.text),
         name.span,
     ));
+}
+
+/// The type the checker gives an operand of an already checked document. None
+/// for a bare enum member and for comparisons and other predicates.
+pub(crate) fn operand_type<'a>(
+    expression: &Expr,
+    fields: &HashMap<&str, &Field>,
+    parameters: &HashMap<&str, &Parameter>,
+    index: &'a TypeIndex<'a>,
+) -> Option<ResolvedType<'a>> {
+    match resolve_operand(expression, fields, parameters, index, &mut Vec::new()) {
+        Operand::Typed(resolved) => resolved,
+        Operand::Unbound(_) => None,
+    }
 }
 
 /// Projection support for the checked-semantics protocol: a read-only type

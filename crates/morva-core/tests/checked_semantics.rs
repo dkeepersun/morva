@@ -171,7 +171,12 @@ fn canonical_json_matches_the_independently_checked_literal() {
     "morva.locations.byte-range",
     "morva.findings.v1",
     "morva.coverage.v1",
-    "morva.checked-model.v1"
+    "morva.checked-model.v1",
+    "morva.modules.v1",
+    "morva.lifecycle.v1",
+    "morva.dispatch.v1",
+    "morva.multi-run.v1",
+    "morva.values.v1"
   ],
   "producer": {
     "name": "morva",

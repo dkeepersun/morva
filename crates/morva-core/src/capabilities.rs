@@ -231,7 +231,7 @@ pub fn capabilities() -> CapabilityInventory {
             "quantifiers over anything but one List<Entity> field",
             "time-of-day and duration types (instants are Integer epoch seconds)",
             "idempotency entry expiry and remembered failures",
-            "checked-semantics protocol projection of dispatch and multi-run scenarios",
+            "checked-semantics protocol projection of multi-file projects",
         ],
     }
 }

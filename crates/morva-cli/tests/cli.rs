@@ -1667,3 +1667,40 @@ fn multi_run_scenarios_report_each_step_and_the_first_failed_step() {
     assert!(stdout.contains("\"step\": 2"));
     assert!(stdout.contains("\"outcome\": \"rejected\""));
 }
+
+#[test]
+fn export_prints_the_checked_semantics_document() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/payout-replay.morva"
+    );
+    let run = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_morva"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let valid = run(&["export", example]);
+    assert_eq!(valid.status.code(), Some(0));
+    let json = text(&valid.stdout);
+    assert!(json.starts_with("{\n  \"protocol\": \"morva.checked-semantics\""));
+    assert!(json.contains("\"name\": \"payout-replay.morva\""));
+    assert!(!json.contains("examples/"), "the path stays private");
+    assert_eq!(
+        run(&["export", example, "--format", "json"]).stdout,
+        valid.stdout
+    );
+
+    let broken = std::env::temp_dir().join(format!("morva-export-{}.morva", std::process::id()));
+    std::fs::write(&broken, "system S { entity E { a: Missing } }\n").unwrap();
+    let invalid = run(&["export", broken.to_str().unwrap()]);
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(text(&invalid.stdout).contains("\"status\": \"invalid\""));
+
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/order-project");
+    let project = run(&["export", directory]);
+    assert_eq!(project.status.code(), Some(2));
+    assert!(text(&project.stdout).contains("export takes one .morva file"));
+    assert_eq!(run(&["export", "/missing.morva"]).status.code(), Some(2));
+}
