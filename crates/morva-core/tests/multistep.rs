@@ -207,7 +207,7 @@ fn dispatch_declarations_are_checked() {
     let collision = "system S {
   entity A { n: Integer }
   action Go(a: A) {}
-  module M {
+  service M {
     dispatch Go(a: A) { Go }
   }
 }

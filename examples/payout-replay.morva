@@ -21,6 +21,17 @@ system Payout {
     invariant held + paid + released == amount
   }
 
+  // Every legal state change in one place. A contradicting final signal only
+  // moves a settled payout to review; nothing ever returns to Held.
+  lifecycle AttemptFlow for Attempt.status {
+    initial Held
+    final ReviewPaid, ReviewReleased
+    Held -> Unknown, Paid, Released
+    Unknown -> Paid, Released
+    Paid -> ReviewPaid
+    Released -> ReviewReleased
+  }
+
   action TimeoutWhileHeld(b: Attempt) {
     requires b.status == Held
     effects b.status = Unknown

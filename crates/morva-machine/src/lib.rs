@@ -341,6 +341,72 @@ fn ast_declaration(declaration: &Declaration, model: &MachineModel<'_>) -> Json 
                 ),
             ),
         ]),
+        Declaration::Module(module) => Json::Object(vec![
+            ("kind", Json::string("module")),
+            ("name", Json::string(&module.name.text)),
+            ("location", model.locate(module.name.span)),
+            (
+                "imports",
+                Json::Array(
+                    module
+                        .imports
+                        .iter()
+                        .map(|import| {
+                            Json::Object(vec![
+                                ("target", Json::string(&import.target.text)),
+                                ("name", Json::string(&import.local_name().text)),
+                                ("location", model.locate(import.span)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "declarations",
+                Json::Array(
+                    module
+                        .declarations
+                        .iter()
+                        .map(|declaration| ast_declaration(declaration, model))
+                        .collect(),
+                ),
+            ),
+        ]),
+        Declaration::Lifecycle(lifecycle) => {
+            let states = |states: &[morva_core::Name]| {
+                Json::Array(
+                    states
+                        .iter()
+                        .map(|state| Json::string(&state.text))
+                        .collect(),
+                )
+            };
+            Json::Object(vec![
+                ("kind", Json::string("lifecycle")),
+                ("name", Json::string(&lifecycle.name.text)),
+                ("location", model.locate(lifecycle.name.span)),
+                ("entity", Json::string(&lifecycle.entity.text)),
+                ("field", Json::string(&lifecycle.field.text)),
+                ("initial_states", states(&lifecycle.initial_states)),
+                ("final_states", states(&lifecycle.final_states)),
+                (
+                    "transitions",
+                    Json::Array(
+                        lifecycle
+                            .transitions
+                            .iter()
+                            .map(|transition| {
+                                Json::Object(vec![
+                                    ("from", Json::string(&transition.from.text)),
+                                    ("to", Json::string(&transition.to.text)),
+                                    ("location", model.locate(transition.to.span)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        }
         Declaration::Enum(enumeration) => Json::Object(vec![
             ("kind", Json::string("enum")),
             ("name", Json::string(&enumeration.name.text)),
@@ -792,7 +858,7 @@ pub fn inspect(model: &MachineModel<'_>) -> (Vec<Json>, Json) {
         }
     }
 
-    let document = model.document();
+    let document = morva_core::qualified(model.document());
     let mut enumerations = Vec::new();
     let mut entities = Vec::new();
     let mut actions = Vec::new();

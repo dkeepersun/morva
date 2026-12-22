@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use crate::analysis::{self, NoticeKind};
 use crate::ast::*;
 use crate::json::Json;
+use crate::resolve::short_name;
 use crate::semantic::{self, ResolvedType, TypeIndex};
 use crate::sha256;
 
@@ -634,6 +635,8 @@ enum OperandShape<'a> {
 }
 
 fn project_model(document: &Document) -> Result<CheckedModel, ProtocolBuildError> {
+    let qualified = crate::qualified(document);
+    let document = qualified.as_ref();
     let system = document
         .declarations
         .iter()
@@ -688,10 +691,19 @@ impl<'a> Projector<'a> {
                 Declaration::Container(container) => {
                     container_path.push(ContainerRef {
                         container_kind: container.kind.clone(),
-                        name: container.name.text.clone(),
+                        name: short_name(&container.name.text).to_owned(),
                         location: source_location(container.name.span),
                     });
                     self.declarations(&container.declarations, container_path, output)?;
+                    container_path.pop();
+                }
+                Declaration::Module(module) => {
+                    container_path.push(ContainerRef {
+                        container_kind: "module".to_owned(),
+                        name: short_name(&module.name.text).to_owned(),
+                        location: source_location(module.name.span),
+                    });
+                    self.declarations(&module.declarations, container_path, output)?;
                     container_path.pop();
                 }
                 Declaration::Enum(enumeration) => {
@@ -713,6 +725,12 @@ impl<'a> Projector<'a> {
                     output.push(DeclarationNode::Scenario(
                         self.scenario_node(scenario, container_path)?,
                     ));
+                }
+                Declaration::Lifecycle(lifecycle) => {
+                    return Err(projection_error(format!(
+                        "lifecycle '{}' is not representable in checked-semantics v1",
+                        lifecycle.name.text
+                    )));
                 }
                 Declaration::Dispatch(dispatch) => {
                     return Err(projection_error(format!(
@@ -749,7 +767,7 @@ impl<'a> Projector<'a> {
         Ok(EnumNode {
             node_id,
             semantic_key,
-            name: enumeration.name.text.clone(),
+            name: short_name(&enumeration.name.text).to_owned(),
             location: source_location(enumeration.span),
             container_path: container_path.to_vec(),
             members,
@@ -785,7 +803,7 @@ impl<'a> Projector<'a> {
         Ok(EntityNode {
             node_id,
             semantic_key,
-            name: entity.name.text.clone(),
+            name: short_name(&entity.name.text).to_owned(),
             location: source_location(entity.span),
             container_path: container_path.to_vec(),
             fields,
@@ -845,7 +863,7 @@ impl<'a> Projector<'a> {
         Ok(ActionNode {
             node_id,
             semantic_key,
-            name: action.name.text.clone(),
+            name: short_name(&action.name.text).to_owned(),
             location: source_location(action.span),
             container_path: container_path.to_vec(),
             parameters,
@@ -931,7 +949,7 @@ impl<'a> Projector<'a> {
         Ok(ScenarioNode {
             node_id: self.node_id(),
             semantic_key: format!("scenario:{}", scenario.name.text),
-            name: scenario.name.text.clone(),
+            name: short_name(&scenario.name.text).to_owned(),
             location: source_location(scenario.span),
             container_path: container_path.to_vec(),
             items,
@@ -1527,11 +1545,14 @@ fn collect_source_declarations(
             Declaration::Container(container) => {
                 collect_source_declarations(&container.declarations, output)
             }
+            Declaration::Module(module) => {
+                collect_source_declarations(&module.declarations, output)
+            }
             Declaration::Enum(item) => output.push(("enum", item.name.text.clone())),
             Declaration::Entity(item) => output.push(("entity", item.name.text.clone())),
             Declaration::Action(item) => output.push(("action", item.name.text.clone())),
             Declaration::Scenario(item) => output.push(("scenario", item.name.text.clone())),
-            Declaration::Dispatch(_) | Declaration::System(_) => {}
+            Declaration::Dispatch(_) | Declaration::Lifecycle(_) | Declaration::System(_) => {}
         }
     }
 }

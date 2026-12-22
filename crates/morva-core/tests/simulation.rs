@@ -20,7 +20,8 @@ fn simulates_the_repository_example() {
     let document = checked(include_str!("../../../examples/order.morva"));
     let report = simulate(&document, "NormalConfirmation").expect("scenario selected");
     assert!(report.succeeded());
-    assert_eq!(report.action, "Confirm");
+    assert_eq!(report.scenario, "Orders.NormalConfirmation");
+    assert_eq!(report.action, "Orders.Confirm");
     assert_eq!(report.phases.len(), 7);
     assert!(report.phases.iter().all(|phase| phase.passed));
     assert_eq!(report.changes.len(), 1);
@@ -403,14 +404,14 @@ fn action_selection_and_binding_are_checked() {
 #[test]
 fn action_and_scenario_names_must_be_globally_unique() {
     let source = r#"system Test {
-  module A {
+  service A {
     action Do {}
     scenario Case {
       run Do()
       expect true
     }
   }
-  module B {
+  service B {
     action Do {}
     scenario Case {
       run Do()

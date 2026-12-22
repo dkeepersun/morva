@@ -111,7 +111,7 @@ fn lexical_and_syntax_failures_use_typed_pipeline_categories() {
 #[test]
 fn coverage_warnings_map_one_to_one_into_unmodeled_entries() {
     let document =
-        document("system Shop {\n  module Compat {}\n  action Save {\n    retry 2\n  }\n}\n");
+        document("system Shop {\n  service Compat {}\n  action Save {\n    retry 2\n  }\n}\n");
     assert_eq!(document.result.status, ResultStatus::Valid);
     assert_eq!(document.result.coverage.fully_modeled, Some(false));
     assert_eq!(document.result.coverage.unmodeled.len(), 2);
@@ -123,7 +123,7 @@ fn coverage_warnings_map_one_to_one_into_unmodeled_entries() {
     assert_eq!(
         document.result.coverage.unmodeled[0].details,
         CoverageDetails::CompatibilityContainer {
-            container_kind: "module".to_owned(),
+            container_kind: "service".to_owned(),
             name: "Compat".to_owned(),
         }
     );

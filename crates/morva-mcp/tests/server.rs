@@ -183,7 +183,7 @@ fn the_capability_resource_serves_the_core_inventory_deterministically() {
     assert!(text.contains("\"declarations\": [\n      \"system\","));
     assert!(text.contains("\"soft_behaviors\": [\n      \"atomic\","));
     assert!(text.contains("\"unsupported\": ["));
-    assert!(text.contains("\"version\": 6"));
+    assert!(text.contains("\"version\": 7"));
 }
 
 fn payload_of_resource(line: &str) -> String {
@@ -292,7 +292,7 @@ fn source_bundles_are_validated_before_any_parse() {
 fn morva_parse_and_inspect_reuse_the_cli_payloads() {
     let sources: &[(&str, &str)] = &[(
         "model.morva",
-        "system Shop {\n  module Compat {}\n  entity Order { vip: Boolean\n    paid: Boolean }\n  action Ship(order: Order) {\n    requires !order.paid || order.vip\n  }\n}\n",
+        "system Shop {\n  service Compat {}\n  entity Order { vip: Boolean\n    paid: Boolean }\n  action Ship(order: Order) {\n    requires !order.paid || order.vip\n  }\n}\n",
     )];
     let parse = tool_call(2, "morva_parse", sources, None);
     let inspect = tool_call(3, "morva_inspect", sources, None);
@@ -301,12 +301,12 @@ fn morva_parse_and_inspect_reuse_the_cli_payloads() {
     assert!(ast.contains("\"command\": \"parse\""));
     assert!(ast.contains("\"kind\": \"or\""));
     assert!(ast.contains("\"kind\": \"not\""));
-    assert!(ast.contains("\"container_kind\": \"module\""));
+    assert!(ast.contains("\"container_kind\": \"service\""));
     assert!(ast.contains("\"source\": \"model.morva\""));
     let summary = payload_of(&lines[2]);
     assert!(summary.contains("\"command\": \"inspect\""));
     assert!(summary.contains("\"item_count\": 1"));
-    assert!(summary.contains("\"container_kind\": \"module\""));
+    assert!(summary.contains("\"container_kind\": \"service\""));
     assert!(summary.contains("\"severity\": \"warning\""));
 
     // A model error surfaces as a language-level result for both tools.

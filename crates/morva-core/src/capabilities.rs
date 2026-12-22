@@ -8,7 +8,7 @@ use crate::semantic::{BUILTIN_TYPE_ALIASES, BUILTIN_TYPE_NAMES};
 use crate::simulate::SimulationPhase;
 
 /// Bumped only on reviewed contract changes to the inventory shape or content.
-pub const CAPABILITY_INVENTORY_VERSION: u32 = 6;
+pub const CAPABILITY_INVENTORY_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityInventory {
@@ -120,6 +120,16 @@ fn construct_support() -> Vec<ConstructSupport> {
         ),
     ];
     items.push(item(
+        "module scopes with qualified names and import",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
+    items.push(item(
+        "lifecycle state machine over an enum field (graph checked, transitions enforced per step)",
+        SupportLevel::Executable,
+        Criticality::Critical,
+    ));
+    items.push(item(
         "scalar run arguments (constants for Integer, Decimal, Money, Boolean, enum, Date, String, ID parameters)",
         SupportLevel::Executable,
         Criticality::Critical,
@@ -221,8 +231,6 @@ pub fn capabilities() -> CapabilityInventory {
             "time-of-day and duration types (instants are Integer epoch seconds)",
             "idempotency entry expiry and remembered failures",
             "checked-semantics protocol projection of dispatch and multi-run scenarios",
-            "module scoping and qualified names",
-            "state machine semantics for lifecycle",
         ],
     }
 }

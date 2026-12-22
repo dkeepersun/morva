@@ -1023,6 +1023,24 @@ fn print_declaration(declaration: &Declaration, depth: usize) {
         Declaration::Enum(enumeration) => print_enum(enumeration, depth),
         Declaration::Action(action) => print_action(action, depth),
         Declaration::Scenario(scenario) => print_scenario(scenario, depth),
+        Declaration::Lifecycle(lifecycle) => {
+            println!(
+                "{indent}lifecycle {} for {}.{}",
+                lifecycle.name.text, lifecycle.entity.text, lifecycle.field.text
+            );
+            for state in &lifecycle.initial_states {
+                println!("{indent}  initial {}", state.text);
+            }
+            for state in &lifecycle.final_states {
+                println!("{indent}  final {}", state.text);
+            }
+            for transition in &lifecycle.transitions {
+                println!(
+                    "{indent}  {} -> {}",
+                    transition.from.text, transition.to.text
+                );
+            }
+        }
         Declaration::Dispatch(dispatch) => {
             println!(
                 "{indent}dispatch {}({})",
@@ -1043,6 +1061,16 @@ fn print_declaration(declaration: &Declaration, depth: usize) {
         }
         _ => {
             println!("{indent}{} {}", declaration.kind(), declaration.name().text);
+            if let Declaration::Module(module) = declaration {
+                for import in &module.imports {
+                    let alias = import
+                        .alias
+                        .as_ref()
+                        .map(|alias| format!(" as {}", alias.text))
+                        .unwrap_or_default();
+                    println!("{indent}  import {}{alias}", import.target.text);
+                }
+            }
             for child in declaration.declarations() {
                 print_declaration(child, depth + 1);
             }
@@ -1246,6 +1274,7 @@ fn format_expr(expression: &Expr) -> String {
 }
 
 fn inspect_document(document: &Document, notices: &[Notice]) {
+    let document = morva_core::qualified(document);
     let mut enumerations = Vec::new();
     let mut entities = Vec::new();
     let mut actions = Vec::new();

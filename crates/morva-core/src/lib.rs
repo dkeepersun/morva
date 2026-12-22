@@ -8,6 +8,7 @@ mod numeric;
 mod parser;
 mod project;
 pub mod protocol;
+mod resolve;
 mod semantic;
 mod sha256;
 mod simulate;
@@ -33,6 +34,12 @@ pub use simulate::{
 
 pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {
     parser::parse(source)
+}
+
+/// The document as the checker and simulator see it: every declaration and
+/// reference inside a `module` carries its qualified name.
+pub fn qualified(document: &Document) -> std::borrow::Cow<'_, Document> {
+    resolve::resolve(document).document
 }
 
 pub fn check(document: &Document) -> Vec<Diagnostic> {
