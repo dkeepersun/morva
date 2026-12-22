@@ -65,7 +65,7 @@ A bare identifier is not a general symbolic value. It is valid only when a compa
 
 ## Validation boundary
 
-The current analyzer performs semantic static validation, not theorem proving. It checks:
+`check` performs semantic static validation, not theorem proving; one-step proofs are the separate `prove` command ([proofs.md](proofs.md)). `check` covers:
 
 - lexical and delimiter errors;
 - declaration, enum member, field, parameter, clause, path, comparison, and assignment shape;

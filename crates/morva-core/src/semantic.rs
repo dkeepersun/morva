@@ -1,7 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::Diagnostic;
 use crate::ast::*;
+use crate::encode::{Encoder, Scope};
+use crate::linear::{Formula, Outcome, solve};
 use crate::resolve::qualification_hint;
 
 #[derive(Clone, Copy)]
@@ -1196,8 +1198,84 @@ fn check_entity(entity: &Entity, index: &TypeIndex<'_>, diagnostics: &mut Vec<Di
         check_type_name(&field.type_name, index, diagnostics);
     }
     let parameters = HashMap::new();
+    let first_invariant_diagnostic = diagnostics.len();
     for invariant in &entity.invariants {
         check_predicate(invariant, &fields, &parameters, index, diagnostics);
+    }
+    if diagnostics.len() == first_invariant_diagnostic {
+        let mut group = LinearGroup::new(index);
+        let written = BTreeMap::new();
+        let scope = Scope {
+            parameters: &parameters,
+            entity: Some((entity.name.text.as_str(), entity)),
+            written: &written,
+        };
+        for invariant in &entity.invariants {
+            if let Some(message) = group.conflict(invariant, &scope) {
+                diagnostics.push(Diagnostic::new("MORVA2018", message, invariant.span));
+            }
+        }
+    }
+}
+
+/// Predicates of one state that have to hold together (DKS-1642). Each new
+/// predicate is refuted against the earlier ones by linear reasoning, which
+/// covers ranges, sums and constant factors that exact facts cannot.
+struct LinearGroup<'a> {
+    encoder: Encoder<'a>,
+    accepted: Vec<Formula>,
+}
+
+impl<'a> LinearGroup<'a> {
+    fn new(index: &'a TypeIndex<'a>) -> Self {
+        Self {
+            encoder: Encoder::new(index),
+            accepted: Vec::new(),
+        }
+    }
+
+    fn refuted(&self, formulas: impl Iterator<Item = Formula>) -> bool {
+        let formulas: Vec<_> = formulas
+            .chain(self.encoder.definitions.iter().cloned())
+            .collect();
+        solve(&formulas, self.encoder.integer()) == Outcome::Unsat
+    }
+
+    /// The conflict message when `expression` cannot hold together with the
+    /// accepted predicates. Otherwise it is accepted.
+    fn conflict(&mut self, expression: &Expr, scope: &Scope<'_>) -> Option<String> {
+        let formula = self.encoder.predicate(expression, true, scope);
+        if !self.refuted(self.accepted.iter().chain([&formula]).cloned()) {
+            self.accepted.push(formula);
+            return None;
+        }
+        // Drop every earlier predicate the conflict does not need, so the
+        // message only names paths that take part in it.
+        let mut core = self.accepted.clone();
+        let mut position = 0;
+        while position < core.len() {
+            let dropped = core.remove(position);
+            if !self.refuted(core.iter().chain([&formula]).cloned()) {
+                core.insert(position, dropped);
+                position += 1;
+            }
+        }
+        if core.is_empty() {
+            return Some("predicate is always false".to_owned());
+        }
+        let mut variables = BTreeSet::new();
+        for item in core.iter().chain([&formula]) {
+            item.variables(&mut variables);
+        }
+        let paths = variables
+            .iter()
+            .filter_map(|variable| self.encoder.path_of(*variable))
+            .map(|path| format!("'{path}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "predicate cannot hold together with the earlier constraints on {paths}"
+        ))
     }
 }
 
@@ -1476,6 +1554,13 @@ fn check_predicate_group(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut constraints: HashMap<String, PathConstraints> = HashMap::new();
+    let mut group = LinearGroup::new(index);
+    let written = BTreeMap::new();
+    let scope = Scope {
+        parameters,
+        entity: None,
+        written: &written,
+    };
     for clause in &action.clauses {
         if !include(clause.kind) {
             continue;
@@ -1496,6 +1581,11 @@ fn check_predicate_group(
                     }
                     None => "predicate is always false".to_owned(),
                 };
+                diagnostics.push(Diagnostic::new("MORVA2018", message, expression.span));
+            } else if value != Tri::False
+                && let Some(message) = group.conflict(expression, &scope)
+                && emitted.insert((expression.span.start, expression.span.end))
+            {
                 diagnostics.push(Diagnostic::new("MORVA2018", message, expression.span));
             }
             // Only unconditional top-level exact facts join the group's fact

@@ -29,6 +29,7 @@ cargo run -p morva-cli -- check examples/order.morva
 cargo run -p morva-cli -- parse examples/order.morva
 cargo run -p morva-cli -- inspect examples/order.morva
 cargo run -p morva-cli -- simulate examples/order.morva NormalConfirmation
+cargo run -p morva-cli -- prove examples/wallet-debit.morva
 ```
 
 All four commands parse and semantically check the model first. `parse` prints the

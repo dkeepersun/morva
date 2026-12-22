@@ -344,16 +344,7 @@ pub fn simulate_with_mode(
     }
     let qualified = crate::qualified(document);
     let document = qualified.as_ref();
-    let mut model = Model {
-        actions: HashMap::new(),
-        dispatches: HashMap::new(),
-        scenarios: HashMap::new(),
-        entities: HashMap::new(),
-        enums: HashMap::new(),
-        lifecycles: HashMap::new(),
-    };
-    collect_model(&document.declarations, &mut model);
-    crate::semantic::collect_lifecycles(&document.declarations, &mut model.lifecycles);
+    let model = build_model(document);
     // A scenario in a module may be selected by its short name while only one
     // module declares it.
     let candidates =
@@ -836,87 +827,19 @@ fn run_step<'a>(
     }
     step_pass(&mut step, SimulationPhase::Requires);
 
-    for assignment in action_effects(action) {
-        let Some((path, field)) = action_field(&assignment.target, &bindings) else {
-            return step_fail(
-                step,
-                SimulationPhase::Effects,
-                RuntimeError {
-                    message: "effect target is not a directly bound entity field".to_owned(),
-                    span: assignment.target.span,
-                },
-            );
-        };
-        let value = match evaluate_value(
-            &assignment.value,
-            Some(&field.type_name),
-            &action_context,
-            &step.state,
-            model,
-        ) {
-            Ok(value) => value,
-            Err(error) => return step_fail(step, SimulationPhase::Effects, error),
-        };
-        let value = coerce(value, &field.type_name);
-        if assignment.operator == AssignmentOperator::Set
-            && let Err(error) =
-                ensure_value_type(&value, &field.type_name, model, assignment.value.span)
-        {
-            return step_fail(step, SimulationPhase::Effects, error);
-        }
-        let before = step.state.get(&path).cloned();
-        let after = match assignment.operator {
-            AssignmentOperator::Set => value,
-            AssignmentOperator::Add | AssignmentOperator::Subtract => {
-                let Some(current) = before.as_ref().filter(|value| numeric::is_numeric(value))
-                else {
-                    return step_fail(
-                        step,
-                        SimulationPhase::Effects,
-                        RuntimeError {
-                            message: format!(
-                                "uninitialized or non-numeric compound target '{path}'"
-                            ),
-                            span: assignment.target.span,
-                        },
-                    );
-                };
-                let result = numeric::add(
-                    current,
-                    &value,
-                    assignment.operator == AssignmentOperator::Subtract,
-                )
-                .map(|result| coerce(result, &field.type_name))
-                .and_then(|result| {
-                    ensure_value_type(&result, &field.type_name, model, assignment.span)
-                        .map(|()| result)
-                        .map_err(|error| error.message)
-                });
-                match result {
-                    Ok(result) => result,
-                    Err(message) => {
-                        return step_fail(
-                            step,
-                            SimulationPhase::Effects,
-                            RuntimeError {
-                                message,
-                                span: assignment.span,
-                            },
-                        );
-                    }
-                }
-            }
-        };
-        step.state.insert(path.clone(), after.clone());
-        step.changes.push(StateChange {
-            path,
-            before,
-            after,
-        });
+    if let Err(error) = apply_effects(
+        action,
+        &bindings,
+        &action_context,
+        &mut step.state,
+        &mut step.changes,
+        model,
+    ) {
+        return step_fail(step, SimulationPhase::Effects, error);
     }
     step_pass(&mut step, SimulationPhase::Effects);
 
-    if let Err(error) = check_transitions(action, &bindings, &step, model) {
+    if let Err(error) = check_transitions(action, &bindings, &step.initial, &step.state, model) {
         return step_fail(step, SimulationPhase::FinalInvariants, error);
     }
 
@@ -956,12 +879,87 @@ fn run_step<'a>(
     step
 }
 
+/// Applies the effects of `action` in source order to `state`, recording each
+/// write. On an error the earlier writes stay in place as a trace.
+fn apply_effects(
+    action: &Action,
+    bindings: &[Binding<'_>],
+    context: &EvaluationContext<'_>,
+    state: &mut BTreeMap<String, Value>,
+    changes: &mut Vec<StateChange>,
+    model: &Model<'_>,
+) -> Result<(), RuntimeError> {
+    for assignment in action_effects(action) {
+        let Some((path, field)) = action_field(&assignment.target, bindings) else {
+            return Err(RuntimeError {
+                message: "effect target is not a directly bound entity field".to_owned(),
+                span: assignment.target.span,
+            });
+        };
+        let value = evaluate_value(
+            &assignment.value,
+            Some(&field.type_name),
+            context,
+            state,
+            model,
+        )?;
+        let value = coerce(value, &field.type_name);
+        if assignment.operator == AssignmentOperator::Set
+            && let Err(error) =
+                ensure_value_type(&value, &field.type_name, model, assignment.value.span)
+        {
+            return Err(error);
+        }
+        let before = state.get(&path).cloned();
+        let after = match assignment.operator {
+            AssignmentOperator::Set => value,
+            AssignmentOperator::Add | AssignmentOperator::Subtract => {
+                let Some(current) = before.as_ref().filter(|value| numeric::is_numeric(value))
+                else {
+                    return Err(RuntimeError {
+                        message: format!("uninitialized or non-numeric compound target '{path}'"),
+                        span: assignment.target.span,
+                    });
+                };
+                let result = numeric::add(
+                    current,
+                    &value,
+                    assignment.operator == AssignmentOperator::Subtract,
+                )
+                .map(|result| coerce(result, &field.type_name))
+                .and_then(|result| {
+                    ensure_value_type(&result, &field.type_name, model, assignment.span)
+                        .map(|()| result)
+                        .map_err(|error| error.message)
+                });
+                match result {
+                    Ok(result) => result,
+                    Err(message) => {
+                        return Err(RuntimeError {
+                            message,
+                            span: assignment.span,
+                        });
+                    }
+                }
+            }
+        };
+        state.insert(path.clone(), after.clone());
+        changes.push(StateChange {
+            path,
+            before,
+            after,
+        });
+    }
+    Ok(())
+}
+
 /// Compares every written lifecycle field before and after the whole action,
 /// so intermediate effect values are not transitions of their own.
 fn check_transitions(
     action: &Action,
     bindings: &[Binding<'_>],
-    step: &StepReport,
+    initial: &BTreeMap<String, Value>,
+    state: &BTreeMap<String, Value>,
     model: &Model<'_>,
 ) -> Result<(), RuntimeError> {
     // The last write to a field decides its final value and the error span.
@@ -985,10 +983,10 @@ fn check_transitions(
         }
     }
     for (path, assignment, lifecycle) in writes {
-        let Some(Value::Enum { member: after, .. }) = step.state.get(&path) else {
+        let Some(Value::Enum { member: after, .. }) = state.get(&path) else {
             continue;
         };
-        let message = match step.initial.get(&path) {
+        let message = match initial.get(&path) {
             Some(Value::Enum { member: before, .. }) if !lifecycle.allows(before, after) => {
                 format!(
                     "lifecycle '{}' does not allow '{path}' to change from {before} to {after}",
@@ -1263,6 +1261,120 @@ fn step_fail(mut step: StepReport, phase: SimulationPhase, error: RuntimeError) 
     step
 }
 
+fn build_model(document: &Document) -> Model<'_> {
+    let mut model = Model {
+        actions: HashMap::new(),
+        dispatches: HashMap::new(),
+        scenarios: HashMap::new(),
+        entities: HashMap::new(),
+        enums: HashMap::new(),
+        lifecycles: HashMap::new(),
+    };
+    collect_model(&document.declarations, &mut model);
+    crate::semantic::collect_lifecycles(&document.declarations, &mut model.lifecycles);
+    model
+}
+
+/// The rule a replayed run is expected to break.
+pub(crate) enum ReplayGoal<'a> {
+    /// An action `invariant` or `ensures`.
+    Action(&'a Expr),
+    Entity {
+        parameter: String,
+        invariant: &'a Expr,
+    },
+    /// The last write to a lifecycle field.
+    Lifecycle(&'a Assignment),
+}
+
+/// Runs single actions on explicit states with the evaluator scenarios use,
+/// to confirm the counterexamples of [`crate::prove`].
+pub(crate) struct Replay<'a> {
+    model: Model<'a>,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(document: &'a Document) -> Self {
+        Self {
+            model: build_model(document),
+        }
+    }
+
+    /// Runs `action` on `state`, whose keys are `parameter.field` and, for
+    /// scalar parameters, `parameter`. Returns the writes when the run starts
+    /// valid, passes `requires`, completes its effects, and then breaks
+    /// `goal`. A rule that fails to evaluate does not count as broken.
+    pub(crate) fn violation(
+        &self,
+        action: &'a Action,
+        state: &BTreeMap<String, Value>,
+        goal: &ReplayGoal<'a>,
+    ) -> Option<Vec<StateChange>> {
+        let model = &self.model;
+        // Each entity parameter is its own instance, named after itself.
+        let mut bindings = Vec::new();
+        for parameter in &action.parameters {
+            if let Some(entities) = model.entities.get(parameter.type_name.text.as_str()) {
+                bindings.push(Binding {
+                    parameter,
+                    argument: &parameter.name,
+                    entity: entities.first()?,
+                });
+            }
+        }
+        let mut after = state.clone();
+        let mut scalars = HashMap::new();
+        for parameter in &action.parameters {
+            let name = parameter.name.text.as_str();
+            if let Some(value) = after.remove(name) {
+                scalars.insert(name, value);
+            }
+        }
+        let initial = after.clone();
+        let context = action_context(&bindings, scalars);
+        let entity_context = |binding: &Binding<'a>| EvaluationContext {
+            aliases: HashMap::new(),
+            scalars: HashMap::new(),
+            entity_argument: Some(binding.parameter.name.text.as_str()),
+            entity: Some(binding.entity),
+        };
+        for binding in &bindings {
+            for invariant in &binding.entity.invariants {
+                require_true(invariant, &entity_context(binding), &after, model).ok()?;
+            }
+        }
+        for expression in action_predicates(action, &[ClauseKind::Requires, ClauseKind::Invariant])
+        {
+            require_true(expression, &context, &after, model).ok()?;
+        }
+        let mut changes = Vec::new();
+        apply_effects(action, &bindings, &context, &mut after, &mut changes, model).ok()?;
+        let is_false = |expression: &Expr, context: &EvaluationContext<'_>| {
+            matches!(
+                evaluate_value(expression, None, context, &after, model),
+                Ok(Value::Boolean(false))
+            )
+        };
+        let broken = match goal {
+            ReplayGoal::Action(expression) => is_false(expression, &context),
+            ReplayGoal::Entity {
+                parameter,
+                invariant,
+            } => {
+                let binding = bindings
+                    .iter()
+                    .find(|binding| binding.parameter.name.text == *parameter)?;
+                is_false(invariant, &entity_context(binding))
+            }
+            ReplayGoal::Lifecycle(assignment) => {
+                check_transitions(action, &bindings, &initial, &after, model)
+                    .is_err_and(|error| error.span == assignment.span)
+            }
+        };
+        broken.then_some(changes)
+    }
+}
+
 fn collect_model<'a>(declarations: &'a [Declaration], model: &mut Model<'a>) {
     for declaration in declarations {
         match declaration {
@@ -1390,7 +1502,7 @@ fn action_field<'a>(path: &Path, bindings: &'a [Binding<'a>]) -> Option<(String,
     ))
 }
 
-fn action_predicates<'a>(action: &'a Action, kinds: &[ClauseKind]) -> Vec<&'a Expr> {
+pub(crate) fn action_predicates<'a>(action: &'a Action, kinds: &[ClauseKind]) -> Vec<&'a Expr> {
     action
         .clauses
         .iter()
@@ -1403,7 +1515,7 @@ fn action_predicates<'a>(action: &'a Action, kinds: &[ClauseKind]) -> Vec<&'a Ex
         .collect()
 }
 
-fn action_effects(action: &Action) -> Vec<&Assignment> {
+pub(crate) fn action_effects(action: &Action) -> Vec<&Assignment> {
     action
         .clauses
         .iter()

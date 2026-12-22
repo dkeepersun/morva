@@ -417,6 +417,15 @@ return the seven-phase report payload. State exists only in request-private memo
                     true,
                     true,
                 ),
+                tool_definition(
+                    "morva_prove",
+                    "Read-only: for every action of an in-memory Morva source bundle, try to prove \
+that one run from any valid state keeps the invariants, ensures, and lifecycles. Each rule is \
+proved, refuted by a replayed counterexample, unknown with reasons, or unreachable. Covers single \
+steps only.",
+                    false,
+                    false,
+                ),
             ]),
         )]),
     )
@@ -508,6 +517,7 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         "morva_parse" => "parse",
         "morva_inspect" => "inspect",
         "morva_simulate" => "simulate",
+        "morva_prove" => "prove",
         _ => return error_response(id, -32602, &format!("unknown tool '{name}'")),
     };
     let arguments = params.and_then(|params| params.get("arguments"));
@@ -575,7 +585,7 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
         let (success, items) = morva_machine::check_result_with_mode(&model, mode);
         return tool_result(id, &diagnostics_envelope("check", success, items));
     }
-    // parse, inspect, and simulate require a clean semantic check first,
+    // parse, inspect, simulate, and prove require a clean semantic check first,
     // mirroring the CLI's load_checked_model gate.
     let diagnostics = project.check();
     if !diagnostics.is_empty() {
@@ -600,14 +610,17 @@ fn handle_tools_call(id: Json, params: Option<&ParsedJson>) -> Json {
                 ],
             )
         }
-        "simulate" => {
-            let scenario = scenario.expect("simulate always carries a scenario");
-            match morva_machine::simulate_report_with_mode(&model, &scenario, mode) {
+        "simulate" | "prove" => {
+            let outcome = match &scenario {
+                Some(scenario) => morva_machine::simulate_report_with_mode(&model, scenario, mode),
+                None => morva_machine::prove_report(&model, None),
+            };
+            match outcome {
                 SimulateOutcome::Selection(item) => {
-                    diagnostics_envelope("simulate", false, vec![item])
+                    diagnostics_envelope(command, false, vec![item])
                 }
                 SimulateOutcome::Report { success, report } => morva_machine::envelope(
-                    "simulate",
+                    command,
                     success,
                     vec![("diagnostics", Json::Array(Vec::new())), ("report", report)],
                 ),

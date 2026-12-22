@@ -1234,7 +1234,7 @@ fn capabilities_prints_the_stable_inventory_without_reading_models() {
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert!(first.stderr.is_empty());
     let stdout = text(&first.stdout);
-    assert!(stdout.starts_with("capabilities: v7\n"));
+    assert!(stdout.starts_with("capabilities: v8\n"));
     assert!(stdout.contains(
         "\ndeclarations: system, module, entity, enum, lifecycle, action, dispatch, scenario\n"
     ));
@@ -1506,7 +1506,7 @@ fn json_capabilities_serializes_the_same_core_inventory() {
     let stdout = text(&first.stdout);
     assert!(stdout.contains("\"command\": \"capabilities\""));
     assert!(stdout.contains("\"schema_version\": 1"));
-    assert!(stdout.contains("\"version\": 7"));
+    assert!(stdout.contains("\"version\": 8"));
     for fragment in [
         "\"declarations\": [\n      \"system\",",
         "\"comparison_operators\": [\n      \"==\",",
@@ -1703,4 +1703,54 @@ fn export_prints_the_checked_semantics_document() {
     assert_eq!(project.status.code(), Some(2));
     assert!(text(&project.stdout).contains("export takes one .morva file"));
     assert_eq!(run(&["export", "/missing.morva"]).status.code(), Some(2));
+}
+
+#[test]
+fn prove_reports_verdicts_and_exits_by_result() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/wallet-debit.morva"
+    );
+    let proved = morva(&["prove", model]);
+    assert_eq!(proved.status.code(), Some(0));
+    assert!(
+        text(&proved.stdout)
+            .ends_with("result: 3 proved, 0 counterexample, 0 unknown, 0 unreachable\n"),
+        "{}",
+        text(&proved.stdout)
+    );
+
+    let project = temporary_project("prove");
+    let source = fs::read_to_string(model)
+        .unwrap()
+        .replace("requires amount > 0", "");
+    fs::write(project.join("wallet.morva"), source).unwrap();
+    let path = project.to_str().unwrap();
+    let broken = morva(&["prove", path, "Freeze"]);
+    assert_eq!(broken.status.code(), Some(1));
+    let output = text(&broken.stdout);
+    assert!(
+        output.contains("COUNTEREXAMPLE: invariant of a: Account"),
+        "{output}"
+    );
+    assert!(
+        output.contains("before:") && output.contains("changes:"),
+        "{output}"
+    );
+
+    let json = morva(&["prove", "--format", "json", path]);
+    assert_eq!(json.status.code(), Some(1));
+    let output = text(&json.stdout);
+    assert!(
+        output.contains("\"verdict\": \"counterexample\""),
+        "{output}"
+    );
+    assert!(
+        output.contains("\"kind\": \"entity_invariant\""),
+        "{output}"
+    );
+
+    let unknown = morva(&["prove", path, "Missing"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(text(&unknown.stderr).contains("MORVA4006"));
 }

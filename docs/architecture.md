@@ -53,6 +53,9 @@ presentation     language semantics
 | `resolve.rs` | 模块作用域、import 与限定名解析 | 类型检查 |
 | `project.rs` | 装配同名 system、分配 checked virtual span、回映射 `SourceId + LocalSourceSpan` | 文件发现、IO、模块语义 |
 | `semantic.rs` | 建索引并检查声明、引用、effect、scenario 结构和有限字面量事实一致性 | 形式化证明、完整类型系统 |
+| `linear.rs` | 有上限的精确线性算术判定（DKS-1642） | 非线性算术、第三方求解器 |
+| `encode.rs` | 把已检查的表达式放宽翻译为线性约束 | 判定、报告 |
+| `prove.rs` | 单步证明与经模拟器确认的反例（DKS-1643） | 多步可达性、并发 |
 | `diagnostic.rs` | 稳定 code/message/span 数据模型 | 行列和终端渲染 |
 | `simulate.rs` | runtime `Value`/report 模型；解释一个已检查 scenario 的内存状态变化 | IO、应用代码、持久化、并发 |
 
@@ -118,7 +121,7 @@ presentation     language semantics
 ## 8. 已知技术债务
 
 - 当前静态表达式类型检查只覆盖已有 literal/path/binary、谓词和 effect，不包含通用推断、逻辑/算术表达式、数据流分析或形式化证明。
-- 当前明显矛盾检查只覆盖同阶段精确字面量事实和最终直接赋值；不实例化 entity invariant，不内联 scenario/action，不做区间推理、跨阶段未写路径推理或 compound folding。
+- `check` 的矛盾检查只覆盖同阶段谓词（精确事实与线性推理）和最终直接赋值；不实例化 entity invariant，不内联 scenario/action，不做跨阶段未写路径推理或 compound folding。
 - Simulator 仍保留类型守卫作为纵深防御；其值域仍只含 enum、Boolean 和 Integer，不能由静态 Decimal 规则推导出 Decimal 模拟支持。
 - 负整数字面量尚未形成产品契约；有界诊断窗口不限制完整 message 或安全路径的总输出大小。
 - 增量分析未设计；同一模块不能跨文件重开。

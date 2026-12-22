@@ -2,12 +2,15 @@ mod analysis;
 mod ast;
 mod capabilities;
 mod diagnostic;
+mod encode;
 pub mod json;
 mod lexer;
+mod linear;
 mod numeric;
 mod parser;
 mod project;
 pub mod protocol;
+mod prove;
 mod resolve;
 mod semantic;
 mod sha256;
@@ -25,6 +28,9 @@ pub use diagnostic::Diagnostic;
 pub use project::{
     LocalSourceSpan, Project, ProjectAnalysisReport, ProjectDiagnostic, ProjectFinding,
     ProjectNotice, ProjectSource, SourceId, SourceMap,
+};
+pub use prove::{
+    ActionProof, Counterexample, Obligation, ObligationKind, ProofReport, Verdict, prove,
 };
 pub use simulate::{
     IdempotencyDecision, IdempotencyResult, PhaseResult, SimulationFailure, SimulationOutcome,
